@@ -1,0 +1,30 @@
+# Virtual Environment
+.venv/
+env/
+ENV/
+venv/
+
+# Python caching
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.pytest_cache/
+
+# Local Data Directories / Datasets
+*.csv
+*.parquet
+*.json
+!package.json # Keep if you have specific configurations, otherwise leave out
+tests/golden_ohlcv.csv
+tools/
+
+# IDE / Operating System files
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# Environment Variables / Credentials
+.env
+secret_token.txt
