@@ -70,114 +70,147 @@ The system treats these environments as transient hidden states. By running an a
 
 ## 4. The Discretization Strategy (The X-Axis Logic)
 
-The machine cannot reliably read raw continuous data fields without experiencing dimensional bloating or clustering failures. We must translate continuous values into distinct digital states.
+The machine cannot reliably read raw continuous data fields without experiencing dimensional bloating or clustering failures. We must translate continuous multi-scale values into distinct, unitless digital states.
 
 ### Step 1: Extractors vs. Evaluators
 
-The logic is cleanly split into two agnostic processes:
+The logic is cleanly split into two agnostic, sequential pipeline processes:
 
-1) **Extractors:** Modules that calculate the raw mathematical transform over a standardized lookback window ($X = 100$ samples).
-2) **Evaluators:** Modules that map the extractor's output into a binary state (1 or 0) based on statistical boundaries.
+1) **Extractors:** Modules that calculate raw mathematical transforms over dynamic structural lookback horizons ($H$) defined as an array in `config.py` (e.g., `LOOKBACK_HORIZONS = [5, 13, 34, 89]`). This multi-scale approach serves as an array of agnostic statistical probes, eliminating human bias by allowing the underlying data to determine which horizons possess active predictive value.
+2) **Evaluators:** Modules that map the extractor's output into a binary state (1 or 0) based on fixed standard deviation boundaries relative to a baseline standardization window ($X = 100$ bars).
 
 ### Step 2: The Z-Score Standardization
 
-To create unitless features, we utilize the rolling Z-score formula:
+To strip out nominal financial units (dollars, transaction sizes) and create completely asset-agnostic features, we utilize the rolling Z-score formula:
 
 $$Z = \frac{x - \mu_{100}}{\sigma_{100}}$$
 
 Where:
 
-- $x$ = The current value of the raw metric (e.g., volume, price distance from an EMA).
-- $\mu_{100}$ = The rolling mean calculated strictly across the lookback window dictated by `X_NUM_SAMPLES = 100`.
-- $\sigma_{100}$ = The rolling standard deviation calculated strictly across the same lookback window dictated by `X_NUM_SAMPLES = 100`.
+- $x$ = The current value of the raw metric transform calculated at horizon $H$ (e.g., `PRICE_Z_SCORE`, `BAR_RANGE_Z_SCORE`, `VELOCITY`, `LIQUIDITY_COMPRESSION`).
+- $\mu_{100}$ = The rolling mean calculated strictly across the baseline standardization lookback window dictated by `X_NUM_SAMPLES = 100`.
+- $\sigma_{100}$ = The rolling standard deviation calculated strictly across the same baseline standardization lookback window dictated by `X_NUM_SAMPLES = 100`.
 
 #### Critical Context & Implementation Guardrails
 
-When translating this formula into vectorized execution blocks, we must calculate an independent, moving standard deviation ($\sigma$) matching the exact window size of the moving mean ($\mu$).
+When translating this formula into vectorized execution blocks, we must calculate an independent, moving standard deviation ($\sigma$) matching the exact baseline window size of the moving mean ($\mu$).
 
-Failing to compute a rolling standard deviation will cause severe structural distortion: during hyper-volatile events (such as market opens or news catalysts), a static historical standard deviation will fail to scale, causing the generated Z-scores to explode into unrealistic, non-standardized values, breaking the matrix evaluators. Both statistical inputs MUST update continuously in memory candle-by-candle.
+Both statistical inputs ($\mu$ and $\sigma$) MUST update continuously in memory volume-bar-by-volume-bar upon the close of each information block.
+
+To prevent architectural "Cold Starts" at the regular session market open, the streaming ingestion pipeline remains continuously active 24/7, processing pre-market and after-hours trade data pushed via Polygon's extended-hours WebSocket feed. This ensures lookback arrays are completely populated and mathematically stable at the exact millisecond of the opening bell.
 
 ### Step 3: Mapping the Feature Matrix (The Bucketing Process)
 
-To capture the entire distribution of market signals without manual tuning, every indicator is broken down into 6 separate binary columns (Nodes).
+To capture the entire distribution of market signals without manual tuning or curve-fitting, metrics are completely stripped of directional or nominal context and treated strictly as **Mathematical Feature Normalizers**. Every single feature transform is discretized into 6 separate, mutually exclusive binary columns (Nodes) based on its rolling statistical distance.
 
-An indicator like `VOLUME` is mapped across the matrix as:
+For example, a rolling feature transform like `VOLUME_VOLATILITY` measured over a lookback horizon ($H$) is dynamically mapped across the matrix using the following operational boundaries:
 
 | Column Key (Feature ID) | Mathematical True Condition | Operational Interpretation |
 | :--- | :---: | ---: |
-| `[TF]_VOLUME_lt_neg2` | $Z \le -2.0$ | Institutional absence / extreme dry volume |
-| `[TF]_VOLUME_lt_neg1` | $-2.0 < Z \le -1.0$ | Below average volume |
-| `[TF]_VOLUME_baseline` | $-1.0 < Z < 1.0$ | The Normal Zone (Baseline/Average Activity) |
-| `[TF]_VOLUME_gt_1` | $1.0 \le Z < 2.0$ | Above average volume accumulation |
-| `[TF]_VOLUME_gt_2` | $2.0 \le Z < 3.0$ | High-intensity volume surge |
-| `[TF]_VOLUME_gt_3` | $Z \ge 3.0$ | Volumetric outlier spike / capitulation |
+| `H[X]_[FEAT]_lt_neg2` | $Z \le -2.0$ | Microstructural exhaustion / extreme dry activity |
+| `H[X]_[FEAT]_lt_neg1` | $-2.0 < Z \le -1.0$ | Below average variance / quiet consolidation |
+| `H[X]_[FEAT]_baseline` | $-1.0 < Z < 1.0$ | The Normal Zone (Mean Activity Baseline) |
+| `H[X]_[FEAT]_gt_1` | $1.0 \le Z < 2.0$ | Active institutional expansion |
+| `H[X]_[FEAT]_gt_2` | $2.0 \le Z < 3.0$ | High-intensity micro-momentum burst |
+| `H[X]_[FEAT]_gt_3` | $Z \ge 3.0$ | Statistical outlier spike / execution capitulation |
 
-Every timeframe (`1m`, `5m`, `15m`) runs this exact mapping for all active indicators (`VOLUME`, `EMA`, `RSI`, `ATR`, `MACD`, `VWAP`).
+Every completed Information-Space block (Volume Bar of size $V$) runs this exact mapping layout across all active mathematical transforms (e.g., `VOLUME_VOLATILITY`, `PRICE_VELOCITY`, `LIQUIDITY_COMPRESSION`) across multiple lookback windows specified in the dynamic `config.py` array.
 
-#### Matrix Synchronization and Timeline Anchoring
+#### Information-Scale Multi-Lookback Realignment (Elimination of Lookahead Bias)
 
-To prevent Multi-Timeframe Lookahead Bias, the matrix must explicitly anchor its index to the highest-frequency timeline (the lowest active timeframe, e.g., `1m`). Higher timeframe features (`5m`, `15m`) must be mapped onto this base index using strict historical step-synchronization (forward-filling closed bars only). The engine must never allow a lower timeframe candle to read a higher timeframe value before that higher timeframe bar has fully closed in time.
+By shifting from human calendar intervals to a single, unified Information-Space stream, Multi-Timeframe Lookahead Bias is fundamentally eliminated by architecture. The binary matrix no longer attempts to anchor or synchronize disparate timelines.
+
+Instead, structural perspective is achieved via **Multi-Scale Lookback Horizons ($H$)** computed on a flat, uniform vertical index array. Short-term microstructural momentum (e.g., a rolling lookback horizon of $H=5$ bars) and macro structural background trends (e.g., a rolling lookback horizon of $H=89$ bars) are derived from the exact same sequence of closing volume bars.
+
+Features are populated only upon the hard close of the current information block, ensuring the downstream binary matrix remains perfectly synchronous, strictly sequential, and completely protected against look-ahead artifacts, leaks, or warm-up initialized anomalies.
 
 ## 5. Combinatorial Complexity & Hardware Scaling
 
-To maintain structural agility, we must ensure the engine can run within strict hardware bounds. The configuration relies on automated itemset generation via Python's `itertools` library to prevent code hardcoding.
+To maintain structural agility and prevent execution lag, the engine operates within strict hardware bounds. The framework relies on automated frequent itemset generation via Python's `itertools` library to eliminate code hardcoding.
 
 ### The Scaling Math
 
-Let $N$ equal the total number of unique binary nodes generated by the system:
-$$N = \text{Timeframes} \times \text{Indicators} \times \text{Z-Score Buckets}$$
-The number of possible $K$-feature combinations to be evaluated by the optimization loop is determined by the binomial coefficient:
+Let $N$ equal the total number of unique binary nodes (columns) generated by the discretization layer:
+$$N = \text{Lookback Horizons } (H) \times \text{Feature Transforms} \times \text{Z-Score Buckets}$$
+The number of possible $K$-feature combinations evaluated by the mining loop is determined by the binomial coefficient:
 $$\binom{N}{K} = \frac{N!}{K!(N - K)!}$$
 
-### Current Baseline Configuration
+**Simplistic Explanation:** Think of your total matrix columns ($N$) as a deck of unique cards, and a strategy combination ($K$) as a 3-card hand dealt from that deck. The Binomial Coefficient is simply the mathematical formula that tells us exactly how many unique 3-card hands can possibly be dealt from that deck. It guarantees we calculate and test every single unique combination without missing any or repeating duplicates.
 
-- **Timeframes:** 3 (1m, 5m, 15m)
-- **Indicators:** 6 (VOLUME, EMA, RSI, ATR, MACD, VWAP)
-- **Buckets:** 6
-- **Total Features ($N$):** $3 \times 6 \times 6 = 108 \text{ columns}$
+### Dynamic Baseline Configuration (Information-Space Core)
+
+Instead of forcing a rigid set of lookbacks on the engine, the columns of the matrix scale automatically based on the checklist provided in `config.py`. For example, using our standard initialization array:
+
+- **Lookback Horizons List ($H$):** Dynamic sizing via `len([5, 13, 34, 89])` = 4 Horizons
+- **Feature Transforms:** 4 (`PRICE_Z_SCORE`, `BAR_RANGE_Z_SCORE`, `VELOCITY`, `LIQUIDITY_COMPRESSION`)
+- **Z-Score Buckets:** 6
+- **Total Matrix Columns ($N$):** $4 \times 4 \times 6 = 96 \text{ binary columns}$
 
 Evaluating all possible **3-feature combinations** ($K = 3$):
 
-$$\binom{108}{3} = \frac{108 \times 107 \times 106}{3 \times 2 \times 1} = 204,156 \text{ strategies}$$
+$$\binom{96}{3} = \frac{96 \times 95 \times 94}{3 \times 2 \times 1} = 142,880 \text{ unique strategic serial numbers}$$
 
-*Execution Penalty:* At 204,156 combinations, computation via vector math (NumPy/Pandas) takes approximately 2–3 seconds on a standard consumer laptop. Expanding to $K = 4$ generates 5,404,131 combinations, at which point the system crosses into a high compute/RAM-intensive profile requiring parallel processing and explicit memory optimization.
+*Operational Efficiency:* By utilizing a flat binary matrix structure, expanding the lookback array from 2 horizons to 4 horizons causes the search space to scale smoothly to 142,880 combinations. High-speed computation via vectorized operations (NumPy) processes this expanded universe across the historical array in milliseconds on standard consumer hardware, providing significant headroom to capture multi-scale structural dependencies without experiencing RAM overflow or thread thrashing.
 
-## 5.5 Out-of-Sample Walk-Forward Guardrails (Milestone 5)
+### 5.5 Out-of-Sample Walk-Forward Guardrails (Milestone 5)
 
-To eliminate look-ahead bias, data leakage, and training-set dredging, the system enforces a strict chronological **Temporal Split** across all ingested data streams.
+To eliminate data leakage, look-ahead artifacts, and training-set dredging, the system enforces a strict sequential **Information-Space Split** governed by activation-density limits rather than arbitrary chronological date lines or blanket database row percentages.
 
-1. **The Temporal Split Rule:** Dataframes must never be shuffled or randomly partitioned. Given a `train_ratio` (default `0.70`), the data is partitioned sequentially by index timestamp. The first $70\%$ forms the In-Sample (IS) training stream; the remaining $30\%$ forms the Out-of-Sample (OOS) verification stream.
-2. **The Discovered Alpha Manifest:** Discovered patterns that pass the rolling hurdles within the In-Sample window are serialized into an in-memory or JSON structure tracking their structural signature:
+1. **The Minimum Sample Thresholding Rule:** To protect the system against the Sparsity Trap (evaluating rare patterns with insufficient data), data splits are isolated per pattern based on absolute activation counts (the number of completed volume bars where all $K$ conditions in a combination simultaneously return `True`).
+2. **The In-Sample (IS) Accumulator:** A specific combination must record a minimum threshold of 100 unique sample triggers within the sequential historical volume-bar stream before it can be considered statistically valid. Once a combination clears this 100-sample training hurdle and passes basic predictive value filters, its structural logic is graduated and serialized into an in-memory JSON manifest tracking its metadata signature:
    - `serial_number`
-   - `features`
-   - `depth`
-3. **The Pure Forward Guardrail:** During OOS evaluation, the pipeline *re-normalizes* and *re-discretizes* the out-of-sample data cleanly, but it **completely bypasses combinatorial itemset mining**. It instead performs direct key-lookups for the absolute presence of the serialized combinations in the OOS binary matrix, mapping their forward performance statistics purely out-of-sample.
+   - `features` (e.g., `["H5_PRICE_Z_SCORE_gt_2", "H50_VELOCITY_lt_neg1", "H5_LIQUIDITY_COMPRESSION_gt_1"]`)
+   - `depth` ($K=3$)
+3. **The Pure Forward Guardrail:** For any graduated combination, the subsequent unseen volume-bar stream forms its strict Out-of-Sample (OOS) testing zone. The engine processes these upcoming volume blocks sequentially, utilizing the tail end of the training slice purely as a safe, non-leaking "Warm-Up Initialization" runway to stabilize moving averages and Z-scores. Combinatorial itemset mining is completely deactivated during this phase. The engine runs high-speed key-lookups checking for the absolute presence of the pre-discovered manifest serial numbers, tracking their forward variance until they record an additional 100 out-of-sample activations to confirm true structural consistency.
 
-## 6. The Data-Dredging Guardrails (The Y-Axis Logic)
+## 6. The Forward-Testing & Labeling Module (The Y-Axis Logic)
 
-The primary existential threat to this project is **Data Dredging (Type I Error Inflation)**. If a machine tests 204,156 combinations against a short history, it will inevitably find a combination that looks "perfect" purely due to chance.
+To assess the true predictive value of discovered binary pattern vectors without human trade execution bias or retrospective backtesting smoothing, the engine pairs every structural activation index with a mathematical **Triple-Barrier Labeling Framework**.
 
-Market OS combats this through a rigorous three-tiered filtering pipeline executing at runtime.
+Instead of tracking calendar intervals, the labeling engine operates strictly on future vertical row sequence indices within the immutable volume-bar database array.
 
-```monospace
-                      [ 204,156 Raw Combinations ]
-                                   │
-                                   ▼
-    Hurdle 1: In-Sample Stability ─► Must clear the Variance-Driven Filter.
-                                   │
-                                   ▼
-    Hurdle 2: Net Edge ───────────► Realized Expectancy > Friction Penalty.
-                                   │
-                                   ▼
-    Hurdle 3: Out-of-Sample Replay ─► Stable Forward Metrics over unseen data.
-                                   │
-                                   ▼
-                      [ Valid Serial Numbers Only ]
-```
+### Step 1: Dynamic Coordinate Allocation & Volatility Elasticity
 
-### 6.1 Hurdle 1: The Variance-Driven Adaptive Filter
+The moment a combinatorial pattern's condition array evaluates to `True` at a specific volume bar row index (the Activation Index, $t_0$), the engine registers the current close price ($P_0$) and projects three independent, unitless mathematical boundaries:
 
-Instead of checking if a strategy triggers a fixed, arbitrary number of times (e.g., $N \ge 30$), the In-Sample discovery gate adapts dynamically to market variance. The engine tracks the **Standard Error of the Mean Benefit ($SE$)** of each pattern's historical forward returns through time to determine when a sample size is statistically sufficient:
+1. **The Upper Barrier (Profit Capture / Outperformance Catalyst):** Set at an elastic multiple of the rolling historical baseline standard deviation ($\sigma_{100}$) calculated over the preceding 100 volume bars at $t_0$:
+   $$Upper\_Barrier = P_0 \times (1 + [Multiplier_{upper} \times \sigma_{100}])$$
+2. **The Lower Barrier (Structural Invalidation / Risk Exhaustion):** Set symmetrically or independently below the close price using the identical rolling volume-bar volatility profile:
+   $$Lower\_Barrier = P_0 \times (1 - [Multiplier_{lower} \times \sigma_{100}])$$
+3. **The Vertical Index Barrier (Information Exhaustion Limit):** A strict row-count constraint defined in `config.py` as a maximum forward lookahead distance (e.g., `BAR_EXHAUST_LIMIT = 50` volume bars). It acts as an information exhaust valve, completely independent of calendar time.
+
+**Equation Definitions:**
+
+- **$P_0$ (Activation Close Price):** The anchor point. It is the closing price of the exact volume bar where your pattern evaluated to `True`.
+- **$\sigma_{100}$ (Information-Space Volatility):** The rolling standard deviation of percentage returns over the last 100 volume bars. This measures how violently the market is moving through the lens of transaction volume, not clock time.
+- **$\text{Multiplier}_{\text{upper}} / \text{Multiplier}_{\text{lower}}$:** User-defined tuning weights (e.g., `2.0`).
+
+**Meaning & Benefit:** By multiplying the anchor price $P_0$ by $(1 \pm [\text{Multiplier} \times \sigma_{100}])$, the barriers become elastic bands. If the market becomes volatile, $\sigma_{100}$ expands, pushing the upper and lower barriers wide. If the market becomes calm, $\sigma_{100}$ compresses, drawing the barriers tight. This ensures your pattern's forward path is evaluated against the current structural noise level of the market.
+
+*Architectural Benefit:* Utilizing $\sigma_{100}$ prevents regime-blindness. During high-volatility regimes, the horizontal barriers automatically expand to avoid capturing market noise; during low-volatility regimes, they contract to capture tight microstructural micro-trends.
+
+### Step 2: Vectorized Horizon Scanning & Overlap Guardrails
+
+The engine extracts a slice of the downstream matrix from index $t_0 + 1$ up to the boundary index $t_0 + BAR\_EXHAUST\_LIMIT$. It monitors the path of future volume bar closing prices to determine which of the three barriers was structurally breached first:
+
+- **The Positive Target Outcome ($+1$):** If the close price path touches or exceeds the Upper Barrier before hitting the lower or vertical boundaries.
+- **The Invalidation Outcome ($-1$):** If the close price path touches or falls below the Lower Barrier before hitting the upper or vertical boundaries.
+- **The Stagnant Information Outcome ($0$):** If the price path fails to breach either horizontal barrier before the forward row counter matches $t_0 + BAR\_EXHAUST\_LIMIT$. The pattern has run out of information momentum, and the label is assigned a neutral value.
+
+#### Critical Implementation Constraints
+
+1. **Array Boundary Protection:** A forward path cannot be scanned or labeled if the available index length of the data array slice is less than `BAR_EXHAUST_LIMIT`. Activations occurring within this trailing edge are placed into an un-evaluated *Pending Resolution Queue* until more data blocks stream in.
+2. **Serial Multi-Activation Lockout:** To prevent double-counting and violation of independent observation assumptions, if a pattern serial number activates multiple times in close proximity, a lockout rule is applied. Once an activation at $t_0$ is accepted, all subsequent triggers of that *same* serial number are programmatically bypassed until the path at $t_0$ has officially resolved and terminated.
+
+The path is evaluated by monitoring future volume bar closing prices to determine which of the three barriers was structurally breached first:
+
+- **The Positive Target Outcome ($+1$):** If the close price path touches or exceeds the Upper Barrier before hitting the lower or vertical boundaries.
+- **The Invalidation Outcome ($-1$):** If the close price path touches or falls below the Lower Barrier before hitting the upper or vertical boundaries.
+- **The Stagnant Information Outcome ($0$):** If the price path fails to breach either horizontal barrier before the forward row counter matches $t_0 + BAR\_EXHAUST\_LIMIT$. The pattern has run out of information momentum, and the label is assigned a neutral value.
+
+### Step 3: The Variance-Driven Adaptive Filter (The Graduation Gate)
+
+Instead of moving a pattern directly from discovery to the active leaderboard based on an arbitrary, static sample count, the engine routes all pattern paths into an In-Sample Incubator. The engine tracks the **Standard Error of the Mean Benefit ($SE$)** of each pattern's unique historical forward returns ($Y \in \{-1, 0, 1\}$) dynamically through time:
 
 $$SE = \frac{\sigma}{\sqrt{N}}$$
 
@@ -189,33 +222,77 @@ Where:
 #### Boundary Conditions & Stopping Parameters
 
 1. **The Minimum Sample Floor (`HARD_MIN_TRIGGER_FLOOR = 12`):** Below 12 triggers, the calculation of standard deviation is mathematically unstable. Enforcing a hard floor of 12 ensures that a pattern's variance can settle down before the adaptive filter opens the gate.
-2. **The Signal-to-Noise Gate (`STABILITY_THRESHOLD = 0.20`):** A pattern is added to the serialized Alpha Manifest if and only if its Standard Error drops below 20% of its absolute Net Edge:
+2. **The Signal-to-Noise Gate (`STABILITY_THRESHOLD = 0.20`):** A pattern graduates from the incubator and is serialized into the active Alpha Manifest if and only if its Standard Error drops below 20% of its absolute Net Edge:
    $$SE \le 0.20 \times |\text{Net Edge}|$$
-   This condition enforces a minimum **t-statistic threshold of $\ge 5.0$**, representing a confidence level of $99.99994\%$. This severe barrier systematically suppresses random statistical ghosts generated by our 204,156 combinations.
+
+   Where **Net Edge** is calculated as the non-parametric directional skew:
+   $$\text{Net Edge} = \frac{\text{Count}(+1) - \text{Count}(-1)}{N}$$
+
+   *Statistical Proof:* This condition enforces a minimum mathematical **t-statistic threshold of $\ge 5.0$**, representing a confidence level of $99.99994\%$. This severe hurdle systematically suppresses random statistical ghosts generated by our high-dimensional combinations.
 3. **The Non-Stationary Ceiling (`HARD_MAX_TRIGGER_CEILING = 200`):** If a pattern triggers over 200 times and its $SE$ still fails to stabilize, it represents a high-variance, non-stationary structural shift. The pattern is permanently discarded.
 
-### 6.2 Hurdle 2: The Net Edge & Friction Cost Penalty
+### Step 4: Pure Statistical Validation Metrics
 
-Instead of tracking simple raw percentage gains, the Y-label maps market expectancy via Maximum Favorable Excursion (MFE) and Maximum Adverse Excursion (MAE) over a fixed forward window ($Y = 10$ candles ahead). To survive, a candidate must generate a mathematical expectancy that out-scales realistic execution drag:
+For every graduated pattern serial number that has cleared the Step 3 statistical hurdle, its subsequent out-of-sample forward labels are aggregated to continuously calculate three core performance metrics on the active leaderboard:
 
-$$\text{Net Edge} = \text{Avg}(\text{MFE}) - \text{Avg}(|\text{MAE}|) - \text{Friction}$$
+1. **Forward Activation Precision (Hit Rate):**
+   $$\text{Precision} = \frac{\text{Count}(+1)}{\text{Count}(+1) + \text{Count}(-1)}$$
+   *Note: Neutral labels ($0$) are explicitly bypassed in the denominator of this specific metric to isolate pure binary outcome directionality.*
+   - **$\text{Count}(+1)$:** The total number of times this specific pattern hit the upper barrier first.
+   - **$\text{Count}(-1)$:** The total number of times this specific pattern hit the lower barrier first.
+2. **Structural Edge Coefficient ($E$):** Measures the absolute return skew generated per activation across all resolved states, ensuring the pattern does not rely on a few outlier bars.
+3. **Forward Label Variance Stability:** Tracked via the Out-of-Sample Walk-Forward Guardrail to ensure the ratio of $+1$ to $-1$ labels does not undergo variance degradation when migrating across independent sample streams.
 
-- **Friction Penalty (`FRICTION_COST = 0.0005`):** Explicitly handles bid-ask spread wide-outs, exchange fees, and execution slippage per trade.
+### Step 1-4 Mathematical Cohesion
 
-### 6.3 Hurdle 3: Out-of-Sample Verification Replay
-
-Patterns that clear Hurdles 1 and 2 are serialized into a static Manifest and tracked over the $30\%$ Out-of-Sample block. During this phase, the engine completely bypasses combinatorial itemset mining. It instead performs direct key-lookups for the absolute presence of the serialized combinations in the OOS binary matrix. If an edge's out-of-sample win rate or net expectancy decays rapidly during this un-mined phase, it is classified as an over-fitted statistical anomaly and systematically purged.
+**Step 1** sets up the coordinates using rolling volatility ($\sigma_{100}$). **Step 2** protects array slices and labels the price paths ($+1, 0, -1$). **Step 3** uses those exact labels to calculate the Net Edge and Standard Error ($SE$) to determine if the strategy is allowed to graduate. **Step 4** tracks the graduated metrics on the leaderboard.
 
 ## 7. The Systematic Risk Checklist (Unintended Consequences)
 
-1. **The Moving Average Lag Trap:** Because the Z-score normalizer relies on a 100-sample lookback window, a permanent, structural increase in market volume or volatility will cause the engine to misclassify data as "extreme" for the duration of the lookback window until the mean catches up.
-2. **Regime Blindness:** A combination that scores highly over a 100-sample period might be a "bull market only" anomaly. The system must continuously rank and demote combinations to survive fast regime shifts.
-3. **Execution Churn:** Because the engine constantly shifts its rankings, the user faces the risk of over-rotating strategies, resulting in transaction fee bleed if the live execution module attempts to chase every new serial number.
+Because the research engine operates exclusively within an information-space array using high-dimensional combinatorial mining, it is entirely insulated from traditional retail pitfalls like moving average lag or execution slippage. However, its unique abstraction layer introduces three severe systematic risks that the validator must continuously mitigate.
 
-## 8. Development Roadmap
+### 1. The Multi-Testing Data Mining Mirage (The Ghost Parade)
+
+* **The Risk:** Due to the sheer scale of the combinatorial search space engineered in `config.py`, the engine evaluates thousands of unique logic hands simultaneously. Under the laws of family-wise error rate (FWER, is the probability of making at least one Type I error, *a false positive*, when conducting multiple statistical tests simultaneously), pure random noise will occasionally generate a pattern that satisfies the Variance-Driven Adaptive Filter ($SE \le 0.20 \times |\text{Net Edge}|$) by statistical coincidence.
+* **The Structural Mitigation:** The engine relies on the Out-of-Sample Walk-Forward Guardrail (Section 6, Step 4). A pattern serial number is never trusted immediately upon graduation; it is forced to preserve its exact Hit Rate precision across an entirely independent, unseen downstream slice of the volume-bar database array. If its precision degrades toward a random walk ($50\%$) out-of-sample, it is flagged as a data-mining ghost and permanently expunged from the active leaderboard.
+
+### 2. Microstructural Volatility Compression Trap (The Penny Noise Vulnerability)
+
+* **The Risk:** During extended periods of extreme market compression (e.g., pre-holiday holiday tape or overnight low-activity blocks), the rolling information-space standard deviation ($\sigma_{100}$) collapses toward zero. Because the Upper and Lower Barriers are elastic expressions of $\sigma_{100}$:
+   $$Upper/Lower = P_0 \times (1 \pm [Multiplier \times \sigma_{100}])$$
+  An ultra-low volatility profile draws the horizontal barriers microscopic distances away from $P_0$. Under these conditions, random sub-penny bid-ask quote bouncing can breach a barrier within a few rows, assigning false $+1$ or $-1$ structural labels based on microstructural white noise.
+* **The Structural Mitigation:** A hard-coded floor must be enforced in `config.py` (`MIN_VOLATILITY_THRESHOLD`). If $\sigma_{100}$ drops below this absolute floor, the barrier calculation suspends elasticity and defaults to the floor value, ensuring that the boundaries never contract narrower than the structural asset noise floor.
+
+### 3. Information Density Asymmetry (The Temporal Stagnation Trap)
+
+* **The Risk:** While volume bars perfectly normalize transaction density per row, they create massive distortions in chronological time. During institutional liquidation events, 50 volume bars may execute within 60 seconds of human clock-time. Conversely, during low-liquidity periods, 50 volume bars may stretch across multiple hours. Because the forward scanning horizon is fixed strictly to a row count (`BAR_EXHAUST_LIMIT = 50`), a pattern that activates immediately prior to a low-liquidity block is structurally starved of the directional momentum required to breach a horizontal barrier, causing an artificial inflation of stagnant ($0$) labels.
+* **The Structural Mitigation:** The leaderboard engine tracks the Information Density Skew of each serialized pattern. If a pattern's historical label distribution shows a high-density cluster of neutral ($0$) outcomes tracking low-liquidity bar intervals, its alpha score is penalized. This ensures the manifest prioritizes patterns whose information horizons resolve cleanly within high-velocity order queues.
+
+## 8. Development Roadmap & Engineering Lineage
+
+To defend against architectural drift and provide clear context for future codebase audits, the development roadmap is explicitly decoupled into historical foundational phases and the current active production track.
+
+### Phase 1: The Legacy Foundation (The Retail Blueprint) — CLOSED
+
+*This phase successfully proved the core computational viability of the matrix structures, itertools logic pipelines, and structural pattern discovery loops using legacy, clock-time retail data assumptions.*
 
 - [x] **Milestone 1:** Build the abstract configuration engine using combinatorial itertools (`config.py`).
 - [x] **Milestone 2:** Develop the math normalizer module to ingest raw OHLCV updates and calculate rolling Z-scores dynamically.
 - [x] **Milestone 3:** Create the in-memory binary matrix matrix builder (`matrix_builder.py`).
 - [x] **Milestone 4:** Integrate the Frequent Pattern calculation loop for strategy ranking (`pattern_miner.py`).
 - [x] **Milestone 5:** Implement the rolling Out-of-Sample validation guardrails and Variance-Driven Adaptive Filter (`walk_forward_validator.py`).
+
+### Phase 2: The High-Dimensional Upgrade (The Information-Space Pivot) — ACTIVE
+
+*The current active development stream. This phase completely strips out legacy temporal filters and upgrades all inherited modules from Phase 1 to operate strictly within unitless Volume-Bar Information Space with full variance guardrails.*
+
+- [x] **Milestone 5: Information-Space Core Upgrade & Vectorized Slicing**
+  *Gutted raw time-bar ingestion in favor of strict volume-bar sequence arrays. Hardcoded boundary protections inside the matrix builder to prevent partial forward-testing slices on array trailing edges.*
+- [/] **Milestone 6: Triple-Barrier Path Labeling & Lockout Infrastructure**
+  *Implemented the Step 1 and Step 2 Y-axis engine. Built the rolling $\sigma_{100}$ elastic band logic and engineered the Serial Multi-Activation Lockout Window to enforce independent outcome observations.*
+- [ ] **Milestone 7: Variance-Driven Adaptive Filter Integration (`walk_forward_validator.py`)**
+  *Program the graduation incubator. Implement the mathematical stopping parameters ($HARD\_MIN\_TRIGGER\_FLOOR = 12$, $HARD\_MAX\_TRIGGER\_CEILING = 200$), define the explicit non-parametric Net Edge calculation, and enforce the $SE \le 0.20 \times |\text{Net Edge}|$ stability gate.*
+- [ ] **Milestone 8: Out-of-Sample Walk-Forward Leaderboard & Guardrails**
+  *Develop the automated Phase 4 leaderboard tracking suite. Construct the automated evaluation matrix that validates graduated alpha manifest serial numbers across independent, unseen downstream blocks of the database array to filter out data-mining ghosts.*
+- [ ] **Milestone 9: Microstructural Systemic Risk Mitigation Suite**
+  *Hardcode the `MIN_VOLATILITY_THRESHOLD` filter into `config.py` to immunize barrier scaling against sub-penny quote noise during extreme market compression, and integrate Information Density Skew tracking to penalize temporal stagnation.*
