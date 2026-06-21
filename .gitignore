@@ -26,5 +26,6 @@ tools/
 Thumbs.db
 
 # Environment Variables / Credentials
-.env
+.env*
+!.env.example
 secret_token.txt

@@ -1,6 +1,6 @@
 # Market OS Research Engine (Information-Space Core)
 
-An autonomous, non-discretionary microstructural data filter designed to isolate transient statistical anomalies within highly liquid financial markets (initially QQQ) and rank them on an unbiased, variance-adjusted leaderboard.
+An autonomous, non-discretionary microstructural data filter designed to isolate transient statistical anomalies within configured highly liquid markets and rank them on an unbiased, variance-adjusted leaderboard.
 
 ## The Plain English Overview (No Math Required)
 
@@ -49,6 +49,6 @@ This codebase isolates operational code from mathematical and theoretical defini
 
 ### Active Sprint (Information-Space Migration)
 
-- [ ] **Task 1:** Deprecate time-indexed ingestion (`golden_ohlcv.csv`) and build an asynchronous trade-by-trade transaction aggregator.
-- [ ] **Task 2:** Refactor the rolling Z-score feature extractors to calculate metrics across multi-scale lookback steps (e.g., 5-bar vs. 50-bar windows) on a single unified vertical timeline.
-- [ ] **Task 3:** Update the Triple-Barrier labeling method within the validation loop to utilize volume-bar intervals rather than chronological time horizons.
+- [ ] **Task 1: Agnostic Raw Stream Digestion (`data_stream.py`, `data_providers.py`, `data_processors.py`)**
+  - **What:** Establish a parallel framework that maps continuous, live market transactions directly into separate processing pipelines.
+  - **Why:** To isolate real-time market micro-events without forcing them into arbitrary human intervals or hardcoded analytical rules, giving us an unbiased canvas to discover mathematically sound features.

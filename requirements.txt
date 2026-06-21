@@ -1,3 +1,4 @@
 natsort
 numpy
 pandas
+websockets
