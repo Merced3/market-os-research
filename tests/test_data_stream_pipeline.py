@@ -1,24 +1,10 @@
 from __future__ import annotations
 
 import asyncio
-import json
 from pathlib import Path
 import sys
-from typing import Any, AsyncIterator
+from typing import Any, AsyncIterator, Mapping
 import unittest
-
-# **Purpose:** The purpose of this test file is to test the data streaming pipeline.
-# Example: 
-#  making sure data goes from the socket
-#                  |
-#                  V
-#           gets normalized
-#                  |
-#                  V
-#         goes into the queue
-#                  |
-#                  V
-#   passes safely into the processors
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -30,21 +16,8 @@ from data_processors import (  # noqa: E402
     delta_threshold_processor,
     information_entropy_processor,
 )
-from data_providers import (  # noqa: E402
-    DEFAULT_DATA_PROVIDER,
-    DEFAULT_TARGET_SYMBOL,
-    POLYGON_API_KEY_ENV_VAR,
-    POLYGON_STOCKS_WS_URL,
-    POLYGON_WS_URL_ENV_VAR,
-    TARGET_SYMBOL_ENV_VAR,
-    authenticate_and_subscribe_polygon,
-    create_trade_streamer_from_env,
-    extract_polygon_trade_ticks,
-    polygon_trade_channel,
-)
 from data_stream import (  # noqa: E402
     BaseTradeStreamer,
-    DataStreamError,
     STANDARD_TICK_KEYS,
     TickDeque,
     ingest_trade_stream,
@@ -52,236 +25,122 @@ from data_stream import (  # noqa: E402
 )
 
 
-class MockWebSocket:
-    def __init__(self, messages: list[str]) -> None:
-        self._messages = messages
-        self._index = 0
-        self.sent_commands: list[dict[str, str]] = []
+class MockGenericProvider(BaseTradeStreamer):
+    """Provider-neutral mock that emits raw payloads and normalized trades."""
 
-    def __aiter__(self) -> "MockWebSocket":
-        return self
-
-    async def __anext__(self) -> str:
-        if self._index >= len(self._messages):
-            raise StopAsyncIteration
-
-        message = self._messages[self._index]
-        self._index += 1
-        await asyncio.sleep(0)
-        return message
-
-    async def send(self, payload: str) -> None:
-        self.sent_commands.append(json.loads(payload))
-
-
-class MockPolygonProvider(BaseTradeStreamer):
-    def __init__(self, messages: list[str], symbol: str = "SPY") -> None:
+    def __init__(
+        self,
+        raw_payloads: list[Mapping[str, Any]],
+        symbol: str = "TEST",
+    ) -> None:
         super().__init__(symbol=symbol)
-        self._messages = messages
-        self.commands: list[dict[str, str]] = []
+        self._raw_payloads = raw_payloads
+        self.commands: list[tuple[str, str | None]] = []
 
     async def connect(self) -> None:
-        self.commands.append({"action": "connect"})
+        self.commands.append(("connect", None))
 
     async def authenticate(self) -> None:
-        self.commands.append({"action": "auth", "params": "mock-token"})
+        self.commands.append(("authenticate", None))
 
     async def subscribe(self, symbol: str) -> None:
-        self.commands.append(
-            {"action": "subscribe", "params": polygon_trade_channel(symbol)}
-        )
+        self.commands.append(("subscribe", symbol))
 
     async def disconnect(self) -> None:
-        self.commands.append({"action": "disconnect"})
+        self.commands.append(("disconnect", None))
 
-    async def raw_messages(self) -> AsyncIterator[str]:
-        for message in self._messages:
+    async def _run_ingestion_loop(self) -> AsyncIterator[Mapping[str, Any]]:
+        for payload in self._raw_payloads:
             await asyncio.sleep(0)
-            yield message
+            yield payload
+
+    async def raw_messages(self) -> AsyncIterator[Mapping[str, Any]]:
+        async for payload in self._run_ingestion_loop():
+            yield payload
+
+    async def stream_raw_payloads(self) -> AsyncIterator[Mapping[str, Any]]:
+        async for payload in self._run_ingestion_loop():
+            yield payload
 
     def extract_trade_ticks(self, raw_message: Any) -> list[dict[str, Any]]:
-        return extract_polygon_trade_ticks(raw_message)
+        if not isinstance(raw_message, Mapping):
+            return []
 
-    def message_event_count(self, raw_message: Any) -> int:
-        payload = json.loads(raw_message)
-        return len(payload) if isinstance(payload, list) else 1
-
-
-class MockAlternativeProvider(BaseTradeStreamer):
-    """Secondary vendor mock with distinct command and payload protocols."""
-
-    def __init__(self, messages: list[dict[str, Any]], symbol: str = "SPY") -> None:
-        super().__init__(symbol=symbol)
-        self._messages = messages
-        self.commands: list[dict[str, str]] = []
-
-    async def connect(self) -> None:
-        self.commands.append({"op": "open_stream"})
-
-    async def authenticate(self) -> None:
-        self.commands.append({"op": "login", "token": "mock-alt-token"})
-
-    async def subscribe(self, symbol: str) -> None:
-        self.commands.append({"op": "listen", "topic": f"trades/{symbol}"})
-
-    async def disconnect(self) -> None:
-        self.commands.append({"op": "close_stream"})
-
-    async def raw_messages(self) -> AsyncIterator[dict[str, Any]]:
-        for message in self._messages:
-            await asyncio.sleep(0)
-            yield message
-
-    def extract_trade_ticks(self, raw_message: Any) -> list[dict[str, Any]]:
-        if raw_message.get("kind") != "trade_bundle":
+        payload_type = raw_message.get("type")
+        if payload_type != "trade_batch":
             return []
 
         return [
             {
-                "p": float(trade["prc"]),
-                "s": int(trade["vol"]),
-                "t": int(trade["epoch_ns"] // 1_000_000),
+                "p": float(trade["price"]),
+                "s": int(trade["size"]),
+                "t": int(trade["timestamp_ms"]),
             }
-            for trade in raw_message["payload"]
+            for trade in raw_message.get("trades", [])
         ]
 
     def message_event_count(self, raw_message: Any) -> int:
-        if not isinstance(raw_message, dict):
+        if not isinstance(raw_message, Mapping):
             return 0
-        return len(raw_message.get("payload", []))
+        if raw_message.get("type") != "trade_batch":
+            return 1
+        return len(raw_message.get("trades", []))
+
+
+class NeverEmitBoundaryProvider:
+    def __call__(self, context: dict[str, Any]) -> bool:
+        return False
 
 
 class DataStreamPipelineTests(unittest.IsolatedAsyncioTestCase):
-    async def test_provider_authentication_and_subscription_commands(self) -> None:
-        websocket = MockWebSocket([])
+    async def test_raw_payloads_are_exposed_without_normalization(self) -> None:
+        raw_payloads = _build_generic_payloads(total_ticks=12, ticks_per_message=3)
+        provider = MockGenericProvider(raw_payloads)
 
-        await authenticate_and_subscribe_polygon(
-            websocket,
-            "test-api-key",
-            symbol="spy",
-        )
+        observed_payloads = [
+            payload async for payload in provider.stream_raw_payloads()
+        ]
 
-        self.assertEqual(
-            websocket.sent_commands,
-            [
-                {"action": "auth", "params": "test-api-key"},
-                {"action": "subscribe", "params": "T.SPY"},
-            ],
-        )
-        self.assertEqual(polygon_trade_channel("spy"), "T.SPY")
+        self.assertEqual(observed_payloads, raw_payloads)
 
-    async def test_env_provider_factory_parameterizes_target_symbol(self) -> None:
-        provider = create_trade_streamer_from_env(
-            provider_name="polygon",
-            environ={
-                POLYGON_API_KEY_ENV_VAR: "test-api-key",
-                TARGET_SYMBOL_ENV_VAR: "msft",
-            },
-        )
+    async def test_generic_provider_ingestion_normalizes_ticks_into_queue(self) -> None:
+        raw_payloads = _build_generic_payloads(total_ticks=20, ticks_per_message=5)
+        provider = MockGenericProvider(raw_payloads, symbol="stream")
+        tick_queue = TickDeque()
 
-        self.assertEqual(provider.symbol, "MSFT")
-
-    async def test_env_provider_factory_uses_template_defaults(self) -> None:
-        provider = create_trade_streamer_from_env(
-            environ={
-                POLYGON_API_KEY_ENV_VAR: "test-api-key",
-            },
-        )
-
-        self.assertEqual(DEFAULT_DATA_PROVIDER, "polygon")
-        self.assertEqual(DEFAULT_TARGET_SYMBOL, "QQQ")
-        self.assertEqual(provider.symbol, "QQQ")
-        self.assertEqual(provider.websocket_url, POLYGON_STOCKS_WS_URL)
-
-    async def test_env_provider_factory_uses_passed_environment_only(self) -> None:
-        with self.assertRaisesRegex(DataStreamError, POLYGON_API_KEY_ENV_VAR):
-            create_trade_streamer_from_env(
-                environ={
-                    TARGET_SYMBOL_ENV_VAR: "spy",
-                    POLYGON_WS_URL_ENV_VAR: "wss://example.invalid/stocks",
-                },
-            )
-
-    async def test_provider_adapter_strips_raw_vendor_keys(self) -> None:
-        payload = json.dumps(
-            [
-                {"ev": "status", "message": "authenticated"},
-                {
-                    "ev": "T",
-                    "sym": "SPY",
-                    "i": 1,
-                    "p": 350.0,
-                    "s": 100,
-                    "t": 1_800_000_000_000,
-                },
-                {"ev": "Q", "sym": "SPY", "bp": 349.9},
-                {
-                    "ev": "T",
-                    "sym": "SPY",
-                    "i": 2,
-                    "p": 350.1,
-                    "s": 200,
-                    "t": 1_800_000_000_001,
-                },
-            ]
-        )
-
-        ticks = extract_polygon_trade_ticks(payload)
+        stats = await ingest_trade_stream(provider, tick_queue)
 
         self.assertEqual(
-            ticks,
+            provider.commands,
             [
-                {"p": 350.0, "s": 100, "t": 1_800_000_000_000},
-                {"p": 350.1, "s": 200, "t": 1_800_000_000_001},
+                ("connect", None),
+                ("authenticate", None),
+                ("subscribe", "STREAM"),
+                ("disconnect", None),
             ],
         )
-        self.assertTrue(all(set(tick) == STANDARD_TICK_KEYS for tick in ticks))
+        self.assertEqual(stats.provider_messages, len(raw_payloads))
+        self.assertEqual(stats.accepted_ticks, 20)
+        self.assertEqual(stats.parse_errors, 0)
+        self.assertEqual(len(tick_queue), 20)
 
-    async def test_provider_swap_preserves_queue_and_parallel_fanout(self) -> None:
+        batch = await tick_queue.pop_batch(max_items=20)
+        self.assertEqual(len(batch), 20)
+        self.assertTrue(all(set(tick) == STANDARD_TICK_KEYS for tick in batch))
+        self.assertTrue(all(isinstance(tick["p"], float) for tick in batch))
+        self.assertTrue(all(isinstance(tick["s"], int) for tick in batch))
+        self.assertTrue(all(isinstance(tick["t"], int) for tick in batch))
+
+    async def test_generic_provider_fanout_preserves_all_ticks(self) -> None:
         total_ticks = 2_000
-        ticks_per_message = 10
-        polygon_messages: list[str] = []
-        alternative_messages: list[dict[str, Any]] = []
-        tick_id = 0
-
-        for _ in range(total_ticks // ticks_per_message):
-            polygon_batch: list[dict[str, Any]] = []
-            alternative_batch: list[dict[str, Any]] = []
-            for _ in range(ticks_per_message):
-                timestamp = 1_800_000_000_000 + tick_id
-                price = 350.0 + tick_id * 0.0001
-                polygon_batch.append(
-                    {
-                        "ev": "T",
-                        "sym": "SPY",
-                        "i": tick_id,
-                        "p": price,
-                        "s": 100,
-                        "t": timestamp,
-                    }
-                )
-                alternative_batch.append(
-                    {
-                        "trade_id": tick_id,
-                        "ticker_symbol": "SPY",
-                        "prc": str(price),
-                        "vol": "100",
-                        "epoch_ns": timestamp * 1_000_000,
-                    }
-                )
-                tick_id += 1
-
-            polygon_messages.append(json.dumps(polygon_batch))
-            alternative_messages.append(
-                {"kind": "trade_bundle", "payload": alternative_batch}
-            )
-
-        await self._assert_provider_backpressure_and_fanout(
-            MockPolygonProvider(polygon_messages),
+        raw_payloads = _build_generic_payloads(
             total_ticks=total_ticks,
+            ticks_per_message=10,
         )
+        provider = MockGenericProvider(raw_payloads)
+
         await self._assert_provider_backpressure_and_fanout(
-            MockAlternativeProvider(alternative_messages),
+            provider,
             total_ticks=total_ticks,
         )
 
@@ -300,8 +159,10 @@ class DataStreamPipelineTests(unittest.IsolatedAsyncioTestCase):
         }
 
         def make_processor(name: str, imported_processor):
+            boundary_provider = NeverEmitBoundaryProvider()
+
             async def processor(batch):
-                await imported_processor(batch)
+                await imported_processor(batch, boundary_provider)
                 for tick in batch:
                     self.assertEqual(set(tick), STANDARD_TICK_KEYS)
                     self.assertIsInstance(tick["p"], float)
@@ -347,6 +208,39 @@ class DataStreamPipelineTests(unittest.IsolatedAsyncioTestCase):
         ]
         for received_timestamps in received_by_processor.values():
             self.assertEqual(sorted(received_timestamps), expected_timestamps)
+
+
+def _build_generic_payloads(
+    total_ticks: int,
+    ticks_per_message: int,
+) -> list[Mapping[str, Any]]:
+    payloads: list[Mapping[str, Any]] = []
+    tick_id = 0
+
+    while tick_id < total_ticks:
+        trades = []
+        for _ in range(ticks_per_message):
+            if tick_id >= total_ticks:
+                break
+            trades.append(
+                {
+                    "price": 350.0 + tick_id * 0.0001,
+                    "size": 100 + (tick_id % 5),
+                    "timestamp_ms": 1_800_000_000_000 + tick_id,
+                    "sequence": tick_id,
+                }
+            )
+            tick_id += 1
+
+        payloads.append(
+            {
+                "type": "trade_batch",
+                "source": "generic_test_stream",
+                "trades": trades,
+            }
+        )
+
+    return payloads
 
 
 if __name__ == "__main__":

@@ -32,7 +32,7 @@ STANDARD_TICK_KEYS = frozenset(("p", "s", "t"))
 
 Tick = Mapping[str, Any]
 TickBatch = Sequence[Tick]
-Processor = Callable[[TickBatch], Union[Awaitable[None], None]]
+Processor = Callable[[TickBatch], Union[Awaitable[Any], Any]]
 
 
 class DataStreamError(RuntimeError):
@@ -144,6 +144,13 @@ class BaseTradeStreamer(ABC):
     @abstractmethod
     def raw_messages(self) -> AsyncIterator[Any]:
         """Yield provider-native raw messages."""
+
+    @abstractmethod
+    async def stream_raw_payloads(self) -> AsyncIterator[Any]:
+        """Yield unmodified provider payloads for diagnostic consumers."""
+
+        if False:
+            yield None
 
     @abstractmethod
     def extract_trade_ticks(self, raw_message: Any) -> List[dict[str, Any]]:
@@ -312,10 +319,11 @@ async def run_trade_stream_pipeline(
     return queue.stats
 
 
-async def _call_processor(processor: Processor, batch: TickBatch) -> None:
+async def _call_processor(processor: Processor, batch: TickBatch) -> Any:
     result = processor(batch)
     if inspect.isawaitable(result):
-        await result
+        return await result
+    return result
 
 
 async def _sleep_or_stop(

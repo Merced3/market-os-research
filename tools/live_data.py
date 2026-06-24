@@ -1,0 +1,486 @@
+"""Provider-agnostic live data testing and visualization harness.
+
+This script consolidates the old raw stream debugger and terminal stream
+viewer into one flexible utility. It is intentionally kept outside the core
+engine path: developers can use it to inspect websocket connectivity, preview
+standardized ticks moving through `TickDeque`, or simulate live market activity
+without touching the production ingestion modules.
+
+The harness is designed for change. Provider-specific wire protocols are kept
+behind small mode runners, while the clean preview mode uses the public
+`data_providers.py` and `data_stream.py` interfaces. Future providers, terminal
+views, hotkey routers, or processor integrations can be added by replacing the
+runner functions or dependency factories without changing the console display
+contract.
+
+Usage examples:
+
+    python tools/live_data.py
+    python tools/live_data.py --mode clean --symbol QQQ
+    python tools/live_data.py --mode raw --symbol SPY --provider polygon
+    python tools/live_data.py --mode raw --symbol SPY --provider alpaca
+    python tools/live_data.py --mode simulate --symbol QQQ
+    python tools/live_data.py --mode switch --provider polygon
+
+Modes:
+
+    raw
+        Connect directly to the provider websocket and print unparsed raw text
+        records to the console.
+
+    clean
+        Build the standard provider ingestion stack, drain one `TickDeque`, and
+        render standardized `{p, s, t}` ticks on a self-updating terminal line.
+
+    simulate
+        Bypass the network layer and inject realistic synthetic ticks directly
+        into `TickDeque` to exercise the display path offline.
+
+    switch
+        Explicit async placeholder for future multi-provider hotkey routing and
+        runtime provider swapping.
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+from contextlib import suppress
+import json
+import os
+from pathlib import Path
+import random
+import sys
+import time
+from types import TracebackType
+from typing import Any, Awaitable, Callable, Iterable, Optional
+
+
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+from data_providers import (  # noqa: E402
+    DEFAULT_DATA_PROVIDER,
+    DEFAULT_TARGET_SYMBOL,
+    PROVIDER_ENV_VAR,
+    PROVIDER_REGISTRY,
+    TARGET_SYMBOL_ENV_VAR,
+    create_trade_streamer_from_env,
+)
+from data_stream import DataStreamError, TickDeque, ingest_trade_stream  # noqa: E402
+
+
+DEFAULT_PROVIDER = DEFAULT_DATA_PROVIDER
+DEFAULT_SYMBOL = DEFAULT_TARGET_SYMBOL
+DEFAULT_SIMULATION_PRICE = 350.0
+SIMULATION_MIN_DELAY_SECONDS = 0.02
+SIMULATION_MAX_DELAY_SECONDS = 0.05
+CLEAN_CONNECTION_INIT_WINDOW_SECONDS = 2.0
+ASYNCIO_TEARDOWN_FILES = ("asyncio/sslproto.py", "asyncio/proactor_events.py")
+
+
+def load_project_env(project_root: Path = PROJECT_ROOT) -> Optional[Path]:
+    """Load `PROJECT_ROOT/.env` into `os.environ` without third-party packages."""
+
+    env_path = project_root / ".env"
+    if not env_path.exists():
+        return None
+
+    with env_path.open("r", encoding="utf-8") as env_file:
+        for raw_line in env_file:
+            parsed = _parse_env_line(raw_line)
+            if parsed is None:
+                continue
+            key, value = parsed
+            os.environ[key] = value
+
+    return env_path
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="Market OS provider-agnostic live data utility.",
+    )
+    parser.add_argument(
+        "--mode",
+        choices=("raw", "clean", "simulate", "switch"),
+        default="clean",
+        help="Execution mode. Defaults to clean.",
+    )
+    parser.add_argument(
+        "--symbol",
+        default=DEFAULT_SYMBOL,
+        help=f"Target ticker symbol. Defaults to {DEFAULT_SYMBOL}.",
+    )
+    parser.add_argument(
+        "--provider",
+        default=None,
+        help=f"Market data provider. Defaults to {DEFAULT_PROVIDER}.",
+    )
+    return parser
+
+
+async def run_raw_mode(symbol: str, provider: str) -> None:
+    provider_name = provider.lower()
+    provider_cls = PROVIDER_REGISTRY.get(provider_name)
+    if provider_cls is None:
+        raise DataStreamError(f"raw mode is not implemented for provider: {provider}")
+
+    provider_instance = provider_cls(symbol=symbol)
+
+    print("\nStarting raw websocket diagnostic stream.")
+    print(f"Provider: {provider_name} | Symbol: {provider_instance.symbol}")
+    print("Press Ctrl+C to exit cleanly.\n")
+
+    packet_count = 0
+    try:
+        async for raw_payload in provider_instance.stream_raw_payloads():
+            packet_count += 1
+            print(f"[raw #{packet_count:,}] {_format_raw_record(raw_payload)}")
+    finally:
+        await provider_instance.disconnect()
+
+
+async def run_clean_mode(symbol: str, provider: str) -> None:
+    tick_queue = TickDeque()
+    stop_event = asyncio.Event()
+    provider_instance = create_trade_streamer_from_env(
+        provider_name=provider,
+        symbol=symbol,
+    )
+    ingest_task = asyncio.create_task(
+        ingest_trade_stream(provider_instance, tick_queue, stop_event=stop_event)
+    )
+
+    print(f"Connecting to {provider} clean stream for {symbol}.")
+    print("Press Ctrl+C to exit cleanly.\n")
+
+    try:
+        if not await _check_clean_connection_state(ingest_task):
+            return
+
+        await _display_queue(
+            tick_queue=tick_queue,
+            source_label=f"{provider}:{symbol}",
+            producer_task=ingest_task,
+        )
+    finally:
+        stop_event.set()
+        tick_queue.close()
+        await _cancel_tasks((ingest_task,))
+        print("\nClean stream shutdown complete.")
+
+
+async def run_simulate_mode(symbol: str, provider: str) -> None:
+    del provider
+
+    tick_queue = TickDeque()
+    _attach_single_tick_append(tick_queue)
+    stop_event = asyncio.Event()
+    simulator_task = asyncio.create_task(
+        _inject_simulated_ticks(
+            tick_queue=tick_queue,
+            stop_event=stop_event,
+            symbol=symbol,
+        )
+    )
+
+    print(f"Starting offline tick simulation for {symbol}.")
+    print("Press Ctrl+C to exit cleanly.\n")
+
+    try:
+        await _display_queue(
+            tick_queue=tick_queue,
+            source_label="simulate",
+            producer_task=simulator_task,
+        )
+    finally:
+        stop_event.set()
+        tick_queue.close()
+        await _cancel_tasks((simulator_task,))
+        print("\nSimulation shutdown complete.")
+
+
+async def run_switch_mode(symbol: str, provider: str) -> None:
+    """Placeholder for future runtime provider switching and hotkey routing."""
+
+    del symbol, provider
+    print("Switch mode placeholder: runtime provider routing is not implemented yet.")
+
+
+def _format_raw_record(raw_record: Any) -> str:
+    if isinstance(raw_record, bytes):
+        return raw_record.decode("utf-8", errors="replace")
+    if isinstance(raw_record, str):
+        return raw_record
+
+    model_dump_json = getattr(raw_record, "model_dump_json", None)
+    if callable(model_dump_json):
+        return str(model_dump_json())
+
+    try:
+        return json.dumps(raw_record, default=str, sort_keys=True)
+    except TypeError:
+        return repr(raw_record)
+
+
+async def _display_queue(
+    tick_queue: TickDeque,
+    source_label: str,
+    producer_task: Optional[asyncio.Task[Any]] = None,
+) -> None:
+    total_ticks_seen = 0
+    last_tick_timestamp = 0
+
+    while True:
+        if producer_task is not None and producer_task.done() and len(tick_queue) == 0:
+            await _raise_task_failure(producer_task)
+            break
+
+        try:
+            batch = await asyncio.wait_for(
+                tick_queue.pop_batch(max_items=256),
+                timeout=0.25,
+            )
+        except asyncio.TimeoutError:
+            continue
+
+        if not batch:
+            if tick_queue.closed:
+                break
+            continue
+
+        total_ticks_seen += len(batch)
+        latest_tick = batch[-1]
+        last_tick_timestamp = int(latest_tick["t"])
+        output_line = (
+            f"[{source_label}] "
+            f"ticks={total_ticks_seen:<8,} "
+            f"price={float(latest_tick['p']):<10.4f} "
+            f"size={int(latest_tick['s']):<6,} "
+            f"epoch_ms={last_tick_timestamp:<14} "
+            f"queue={len(tick_queue):<5,}"
+        )
+        sys.stdout.write(f"\r{output_line}")
+        sys.stdout.flush()
+
+
+async def _check_clean_connection_state(
+    ingest_task: asyncio.Task[Any],
+    init_window_seconds: float = CLEAN_CONNECTION_INIT_WINDOW_SECONDS,
+) -> bool:
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + init_window_seconds
+
+    while loop.time() < deadline:
+        if ingest_task.done():
+            _consume_task_exception(ingest_task)
+            print("Status: Connection Failed (Unauthorized or Network Error)")
+            return False
+
+        await asyncio.sleep(min(0.05, max(0.0, deadline - loop.time())))
+
+    if ingest_task.done():
+        _consume_task_exception(ingest_task)
+        print("Status: Connection Failed (Unauthorized or Network Error)")
+        return False
+
+    print("Status: Connected / Streaming...")
+    return True
+
+
+async def _inject_simulated_ticks(
+    tick_queue: TickDeque,
+    stop_event: asyncio.Event,
+    symbol: str,
+) -> None:
+    del symbol
+
+    price = DEFAULT_SIMULATION_PRICE
+    size_choices = (1, 5, 10, 25, 50, 100, 200, 500)
+    size_weights = (20, 24, 22, 14, 9, 6, 3, 2)
+
+    try:
+        while not stop_event.is_set() and not tick_queue.closed:
+            price = max(0.01, price + random.gauss(0.0, 0.018))
+            tick = {
+                "p": round(price, 4),
+                "s": int(random.choices(size_choices, weights=size_weights, k=1)[0]),
+                "t": int(time.time() * 1000),
+            }
+            tick_queue.append(tick)
+            await asyncio.sleep(
+                random.uniform(
+                    SIMULATION_MIN_DELAY_SECONDS,
+                    SIMULATION_MAX_DELAY_SECONDS,
+                )
+            )
+    finally:
+        tick_queue.close()
+
+
+def _attach_single_tick_append(tick_queue: TickDeque) -> None:
+    if hasattr(tick_queue, "append"):
+        return
+
+    def append(tick: dict[str, Any]) -> int:
+        return tick_queue.append_many((tick,))
+
+    setattr(tick_queue, "append", append)
+
+
+async def _cancel_tasks(tasks: Iterable[asyncio.Task[Any]]) -> None:
+    active_tasks = [task for task in tasks if not task.done()]
+    for task in active_tasks:
+        task.cancel()
+
+    for task in active_tasks:
+        with suppress(asyncio.CancelledError):
+            await task
+
+
+async def _raise_task_failure(task: asyncio.Task[Any]) -> None:
+    with suppress(asyncio.CancelledError):
+        exception = task.exception()
+        if exception is not None:
+            raise exception
+
+
+def _consume_task_exception(task: asyncio.Task[Any]) -> Optional[BaseException]:
+    with suppress(asyncio.CancelledError):
+        return task.exception()
+    return None
+
+
+def _apply_cli_environment(symbol: str, provider: str) -> None:
+    os.environ[TARGET_SYMBOL_ENV_VAR] = symbol.upper()
+    os.environ[PROVIDER_ENV_VAR] = provider.lower()
+
+
+def _parse_env_line(raw_line: str) -> Optional[tuple[str, str]]:
+    stripped = raw_line.strip()
+    if not stripped or stripped.startswith("#") or "=" not in stripped:
+        return None
+
+    if stripped.startswith("export "):
+        stripped = stripped[len("export ") :].strip()
+
+    key, value = stripped.split("=", 1)
+    key = key.strip()
+    value = value.strip()
+    if not key:
+        return None
+
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
+        value = value[1:-1]
+
+    return key, value
+
+
+async def async_main(argv: Optional[list[str]] = None) -> None:
+    _install_loop_exception_filter(asyncio.get_running_loop())
+    load_project_env()
+    args = build_parser().parse_args(argv)
+    provider = (args.provider or DEFAULT_PROVIDER).strip().lower()
+    symbol = args.symbol.strip().upper()
+    _apply_cli_environment(symbol=symbol, provider=provider)
+
+    mode_runners: dict[str, Callable[[str, str], Awaitable[None]]] = {
+        "raw": run_raw_mode,
+        "clean": run_clean_mode,
+        "simulate": run_simulate_mode,
+        "switch": run_switch_mode,
+    }
+    await mode_runners[args.mode](symbol, provider)
+
+
+def _install_loop_exception_filter(loop: asyncio.AbstractEventLoop) -> None:
+    previous_handler = loop.get_exception_handler()
+
+    def exception_handler(
+        active_loop: asyncio.AbstractEventLoop,
+        context: dict[str, Any],
+    ) -> None:
+        exception = context.get("exception")
+        if isinstance(exception, (RuntimeError, AttributeError)):
+            if _is_asyncio_ssl_proactor_teardown(exception, exception.__traceback__):
+                return
+
+        if previous_handler is not None:
+            previous_handler(active_loop, context)
+        else:
+            active_loop.default_exception_handler(context)
+
+    loop.set_exception_handler(exception_handler)
+
+
+def _install_unraisablehook_filter() -> None:
+    previous_hook = sys.unraisablehook
+
+    def unraisablehook(unraisable: Any) -> None:
+        exception = unraisable.exc_value
+        traceback_obj = unraisable.exc_traceback
+        source_object = getattr(unraisable, "object", None)
+        if isinstance(exception, (RuntimeError, AttributeError)):
+            if _is_asyncio_ssl_proactor_teardown(
+                exception,
+                traceback_obj,
+                source_object,
+            ):
+                return
+
+        previous_hook(unraisable)
+
+    sys.unraisablehook = unraisablehook
+
+
+def _is_asyncio_ssl_proactor_teardown(
+    exception: BaseException,
+    traceback_obj: Optional[TracebackType],
+    source_object: Any = None,
+) -> bool:
+    if not isinstance(exception, (RuntimeError, AttributeError)):
+        return False
+
+    if _traceback_references_asyncio_teardown(traceback_obj):
+        return True
+
+    source_text = f"{source_object!r} {type(source_object)!r}"
+    return (
+        "_ProactorBasePipeTransport" in source_text
+        or "_SSLProtocolTransport" in source_text
+        or "asyncio.proactor_events" in source_text
+        or "asyncio.sslproto" in source_text
+    )
+
+
+def _traceback_references_asyncio_teardown(
+    traceback_obj: Optional[TracebackType],
+) -> bool:
+    while traceback_obj is not None:
+        filename = traceback_obj.tb_frame.f_code.co_filename.replace("\\", "/")
+        if any(filename.endswith(path) for path in ASYNCIO_TEARDOWN_FILES):
+            return True
+        traceback_obj = traceback_obj.tb_next
+    return False
+
+
+def main() -> None:
+    _install_unraisablehook_filter()
+    try:
+        asyncio.run(async_main())
+    except KeyboardInterrupt:
+        print("\nInterrupted by user. Live data harness shutdown complete.")
+    except DataStreamError as exc:
+        print(f"\nLive data harness error: {exc}", file=sys.stderr)
+        raise SystemExit(1) from exc
+    except (RuntimeError, AttributeError) as exc:
+        if _is_asyncio_ssl_proactor_teardown(exc, exc.__traceback__):
+            print("\nLive data harness shutdown complete.")
+            return
+        raise
+
+
+if __name__ == "__main__":
+    main()

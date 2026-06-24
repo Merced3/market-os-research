@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
+from datetime import datetime, timezone
 import inspect
 import json
 import logging
 import os
+import threading
 from typing import Any, AsyncIterator, List, Mapping, Optional, Sequence
 
 from data_stream import (
@@ -23,9 +26,13 @@ PROVIDER_ENV_VAR = "MARKET_OS_DATA_PROVIDER"
 TARGET_SYMBOL_ENV_VAR = "MARKET_OS_TARGET_SYMBOL"
 POLYGON_API_KEY_ENV_VAR = "POLYGON_API_KEY"
 POLYGON_WS_URL_ENV_VAR = "POLYGON_WS_URL"
+ALPACA_API_KEY_ENV_VAR = "ALPACA_API_KEY"
+ALPACA_SECRET_KEY_ENV_VAR = "ALPACA_SECRET_KEY"
 
 DEFAULT_DATA_PROVIDER = "polygon"
 DEFAULT_TARGET_SYMBOL = "QQQ"
+
+_ALPACA_STOP_SENTINEL = object()
 
 
 class PolygonTradeStreamer(BaseTradeStreamer):
@@ -113,6 +120,16 @@ class PolygonTradeStreamer(BaseTradeStreamer):
         async for message in self.websocket:
             yield message
 
+    async def stream_raw_payloads(self) -> AsyncIterator[Any]:
+        await self.connect()
+        try:
+            await self.authenticate()
+            await self.subscribe(self.symbol)
+            async for message in self.raw_messages():
+                yield message
+        finally:
+            await self.disconnect()
+
     def extract_trade_ticks(self, raw_message: Any) -> List[dict[str, Any]]:
         return extract_polygon_trade_ticks(raw_message)
 
@@ -121,6 +138,222 @@ class PolygonTradeStreamer(BaseTradeStreamer):
             return _payload_event_count(_decode_payload(raw_message))
         except (json.JSONDecodeError, UnicodeDecodeError, TypeError):
             return 0
+
+
+class AlpacaTradeStreamer(BaseTradeStreamer):
+    """Alpaca `alpaca-py` websocket provider adapter."""
+
+    def __init__(
+        self,
+        api_key: Optional[str] = None,
+        secret_key: Optional[str] = None,
+        symbol: Optional[str] = None,
+        logger: Optional[logging.Logger] = None,
+        environ: Optional[Mapping[str, str]] = None,
+    ) -> None:
+        env = _resolve_environ(environ)
+        resolved_symbol = _resolve_target_symbol(symbol=symbol, environ=env)
+
+        super().__init__(symbol=resolved_symbol, logger=logger)
+
+        self.api_key = _resolve_required_value(
+            explicit_value=api_key,
+            environ=env,
+            env_var=ALPACA_API_KEY_ENV_VAR,
+            label="Alpaca API key",
+        )
+        self.secret_key = _resolve_required_value(
+            explicit_value=secret_key,
+            environ=env,
+            env_var=ALPACA_SECRET_KEY_ENV_VAR,
+            label="Alpaca secret key",
+        )
+        self.stream: Any = None
+        self._message_queue: Optional[asyncio.Queue[Any]] = None
+        self._owner_loop: Optional[asyncio.AbstractEventLoop] = None
+        self._stream_thread: Optional[threading.Thread] = None
+        self._thread_exception: Optional[BaseException] = None
+
+    async def connect(self) -> None:
+        try:
+            from alpaca.data.live import StockDataStream
+        except ImportError as exc:
+            raise DataStreamError(
+                "The `alpaca-py` package is required for Alpaca ingestion."
+            ) from exc
+
+        self._owner_loop = asyncio.get_running_loop()
+        self._message_queue = asyncio.Queue()
+        self._thread_exception = None
+        self.stream = StockDataStream(
+            self.api_key,
+            self.secret_key,
+            raw_data=False,
+        )
+
+    async def authenticate(self) -> None:
+        if self.stream is None:
+            raise DataStreamError("Alpaca stream is not initialized.")
+
+    async def subscribe(self, symbol: str) -> None:
+        if self.stream is None:
+            raise DataStreamError("Alpaca stream is not initialized.")
+        if self._message_queue is None or self._owner_loop is None:
+            raise DataStreamError("Alpaca stream queue is not initialized.")
+
+        self.stream.subscribe_trades(
+            self._handle_trade_update,
+            normalize_symbol(symbol),
+        )
+        self._stream_thread = threading.Thread(
+            target=self._run_stream,
+            name=f"market-os-alpaca-{normalize_symbol(symbol)}",
+            daemon=True,
+        )
+        self._stream_thread.start()
+
+    async def disconnect(self) -> None:
+        stream = self.stream
+        self.stream = None
+
+        if stream is not None:
+            stop = getattr(stream, "stop", None)
+            if callable(stop):
+                loop = asyncio.get_running_loop()
+                try:
+                    await loop.run_in_executor(None, stop)
+                except Exception as exc:
+                    self.logger.debug("Alpaca stream stop raised during shutdown: %s", exc)
+
+        if self._stream_thread is not None and self._stream_thread.is_alive():
+            loop = asyncio.get_running_loop()
+            await loop.run_in_executor(None, self._stream_thread.join, 5.0)
+
+        self._put_stop_sentinel()
+
+    async def raw_messages(self) -> AsyncIterator[Any]:
+        if self._message_queue is None:
+            raise DataStreamError("Alpaca stream queue is not initialized.")
+
+        while True:
+            message = await self._message_queue.get()
+            if message is _ALPACA_STOP_SENTINEL:
+                if self._thread_exception is not None:
+                    raise DataStreamError(
+                        "Alpaca stream stopped unexpectedly."
+                    ) from self._thread_exception
+                break
+            yield message
+
+    async def stream_raw_payloads(self) -> AsyncIterator[Any]:
+        try:
+            from alpaca.data.live import StockDataStream
+        except ImportError as exc:
+            raise DataStreamError(
+                "The `alpaca-py` package is required for Alpaca raw ingestion."
+            ) from exc
+
+        owner_loop = asyncio.get_running_loop()
+        raw_queue: asyncio.Queue[Any] = asyncio.Queue()
+        raw_stream = StockDataStream(
+            self.api_key,
+            self.secret_key,
+            raw_data=True,
+        )
+        thread_exception: Optional[BaseException] = None
+
+        async def handle_raw_trade(trade: Any) -> None:
+            owner_loop.call_soon_threadsafe(raw_queue.put_nowait, trade)
+
+        def put_stop_sentinel() -> None:
+            if owner_loop.is_closed():
+                return
+            try:
+                owner_loop.call_soon_threadsafe(
+                    raw_queue.put_nowait,
+                    _ALPACA_STOP_SENTINEL,
+                )
+            except RuntimeError:
+                return
+
+        def run_stream() -> None:
+            nonlocal thread_exception
+            try:
+                raw_stream.run()
+            except BaseException as exc:
+                thread_exception = exc
+            finally:
+                put_stop_sentinel()
+
+        raw_stream.subscribe_trades(handle_raw_trade, self.symbol)
+        stream_thread = threading.Thread(
+            target=run_stream,
+            name=f"market-os-alpaca-raw-{self.symbol}",
+            daemon=True,
+        )
+        stream_thread.start()
+
+        try:
+            while True:
+                message = await raw_queue.get()
+                if message is _ALPACA_STOP_SENTINEL:
+                    if thread_exception is not None:
+                        raise DataStreamError(
+                            "Alpaca raw stream stopped unexpectedly."
+                        ) from thread_exception
+                    break
+                yield message
+        finally:
+            stop = getattr(raw_stream, "stop", None)
+            if callable(stop):
+                loop = asyncio.get_running_loop()
+                try:
+                    await loop.run_in_executor(None, stop)
+                except Exception as exc:
+                    self.logger.debug(
+                        "Alpaca raw stream stop raised during shutdown: %s",
+                        exc,
+                    )
+
+            if stream_thread.is_alive():
+                loop = asyncio.get_running_loop()
+                await loop.run_in_executor(None, stream_thread.join, 5.0)
+
+    def extract_trade_ticks(self, raw_message: Any) -> List[dict[str, Any]]:
+        return extract_alpaca_trade_ticks(raw_message)
+
+    def message_event_count(self, raw_message: Any) -> int:
+        return len(self.extract_trade_ticks(raw_message))
+
+    async def _handle_trade_update(self, trade: Any) -> None:
+        if self._owner_loop is None or self._message_queue is None:
+            return
+        self._owner_loop.call_soon_threadsafe(self._message_queue.put_nowait, trade)
+
+    def _run_stream(self) -> None:
+        stream = self.stream
+        if stream is None:
+            return
+
+        try:
+            stream.run()
+        except BaseException as exc:
+            self._thread_exception = exc
+        finally:
+            self._put_stop_sentinel()
+
+    def _put_stop_sentinel(self) -> None:
+        if self._owner_loop is None or self._message_queue is None:
+            return
+        if self._owner_loop.is_closed():
+            return
+        try:
+            self._owner_loop.call_soon_threadsafe(
+                self._message_queue.put_nowait,
+                _ALPACA_STOP_SENTINEL,
+            )
+        except RuntimeError:
+            return
 
 
 def polygon_trade_channel(symbol: str) -> str:
@@ -152,6 +385,22 @@ def extract_polygon_trade_ticks(raw_message: Any) -> List[dict[str, Any]]:
     """Parse one Polygon payload into strict `{p, s, t}` ticks."""
 
     return _extract_polygon_trade_ticks_from_payload(_decode_payload(raw_message))
+
+
+def extract_alpaca_trade_ticks(raw_message: Any) -> List[dict[str, Any]]:
+    """Parse one Alpaca trade update into strict `{p, s, t}` ticks."""
+
+    return [
+        normalize_trade_tick(
+            {
+                "p": _field_value(raw_message, "price", "p"),
+                "s": _field_value(raw_message, "size", "s"),
+                "t": _coerce_epoch_millis(
+                    _field_value(raw_message, "timestamp", "t")
+                ),
+            }
+        )
+    ]
 
 
 def create_trade_streamer_from_env(
@@ -228,6 +477,66 @@ def _decode_payload(raw_message: Any) -> Any:
     return raw_message
 
 
+def _field_value(source: Any, *names: str) -> Any:
+    if isinstance(source, Mapping):
+        for name in names:
+            if name in source:
+                return source[name]
+    else:
+        for name in names:
+            if hasattr(source, name):
+                return getattr(source, name)
+
+    raise DataStreamError(
+        "Alpaca trade event missing required field: " + "/".join(names)
+    )
+
+
+def _coerce_epoch_millis(timestamp_value: Any) -> int:
+    if isinstance(timestamp_value, datetime):
+        timestamp = timestamp_value
+    elif isinstance(timestamp_value, (int, float)):
+        numeric_timestamp = float(timestamp_value)
+        if numeric_timestamp > 1_000_000_000_000_000:
+            return int(numeric_timestamp / 1_000_000)
+        if numeric_timestamp > 1_000_000_000_000:
+            return int(numeric_timestamp)
+        return int(numeric_timestamp * 1000)
+    elif isinstance(timestamp_value, str):
+        timestamp = _parse_datetime_string(timestamp_value)
+    else:
+        raise DataStreamError(
+            f"unsupported Alpaca timestamp type: {type(timestamp_value).__name__}"
+        )
+
+    if timestamp.tzinfo is None:
+        timestamp = timestamp.replace(tzinfo=timezone.utc)
+    return int(timestamp.timestamp() * 1000)
+
+
+def _parse_datetime_string(timestamp_value: str) -> datetime:
+    cleaned = timestamp_value.strip()
+    if cleaned.endswith("Z"):
+        cleaned = cleaned[:-1] + "+00:00"
+
+    if "." in cleaned:
+        prefix, suffix = cleaned.split(".", 1)
+        timezone_separator = "+" if "+" in suffix else "-" if "-" in suffix else None
+        if timezone_separator is not None:
+            fractional, timezone_part = suffix.split(timezone_separator, 1)
+            cleaned = (
+                prefix
+                + "."
+                + fractional[:6].ljust(6, "0")
+                + timezone_separator
+                + timezone_part
+            )
+        else:
+            cleaned = prefix + "." + suffix[:6].ljust(6, "0")
+
+    return datetime.fromisoformat(cleaned)
+
+
 def _extract_polygon_trade_ticks_from_payload(payload: Any) -> List[dict[str, Any]]:
     if isinstance(payload, Mapping):
         messages: Sequence[Any] = (payload,)
@@ -266,11 +575,14 @@ def _payload_event_count(payload: Any) -> int:
 
 
 PROVIDER_REGISTRY = {
+    "alpaca": AlpacaTradeStreamer,
     "polygon": PolygonTradeStreamer,
 }
 
 
 __all__ = [
+    "ALPACA_API_KEY_ENV_VAR",
+    "ALPACA_SECRET_KEY_ENV_VAR",
     "DEFAULT_DATA_PROVIDER",
     "DEFAULT_TARGET_SYMBOL",
     "POLYGON_API_KEY_ENV_VAR",
@@ -280,9 +592,11 @@ __all__ = [
     "PROVIDER_ENV_VAR",
     "PROVIDER_REGISTRY",
     "TARGET_SYMBOL_ENV_VAR",
+    "AlpacaTradeStreamer",
     "PolygonTradeStreamer",
     "authenticate_and_subscribe_polygon",
     "create_trade_streamer_from_env",
+    "extract_alpaca_trade_ticks",
     "extract_polygon_trade_ticks",
     "polygon_trade_channel",
 ]

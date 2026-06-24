@@ -2,3 +2,5 @@ natsort
 numpy
 pandas
 websockets
+pytest
+alpaca-py
