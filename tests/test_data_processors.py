@@ -9,52 +9,26 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from data_processors import (  # noqa: E402
-    CUMULATIVE_VOLUME_SOURCE,
-    DELTA_THRESHOLD_SOURCE,
-    ENTROPY_SOURCE,
-    CumulativeBucketingProcessor,
-    DeltaThresholdProcessor,
-    InformationEntropyProcessor,
-)
-
-
-class NumericBoundaryProvider:
-    def __init__(self, threshold: float, metric: str) -> None:
-        self.threshold = threshold
-        self.metric = metric
-
-
-class BooleanBoundaryProvider:
-    def __init__(self, metric: str, threshold: float) -> None:
-        self.metric = metric
-        self.threshold = threshold
-
-    def should_emit(self, context: dict) -> bool:
-        return float(context[self.metric]) >= self.threshold
+from data_processors import DynamicVolumeProcessor, RollingWelford  # noqa: E402
 
 
 class DataProcessorTests(unittest.IsolatedAsyncioTestCase):
-    async def test_cumulative_volume_bar_state_persists_across_batches(self) -> None:
-        processor = CumulativeBucketingProcessor(
-            NumericBoundaryProvider(threshold=25.0, metric="volume")
+    async def test_dynamic_volume_bootstrap_uses_initial_floor(self) -> None:
+        bars: list[dict] = []
+        processor = DynamicVolumeProcessor(
+            sink=bars,
+            lookback_window=2,
+            initial_volume_floor=25.0,
         )
 
-        first_batch_bars = await processor(
-            [
-                {"p": 100.0, "s": 10, "t": 1},
-                {"p": 101.0, "s": 10, "t": 2},
-            ]
-        )
-        second_batch_bars = await processor(
-            [
-                {"p": 102.0, "s": 10, "t": 3},
-            ]
-        )
+        await processor.process_tick({"p": 100.0, "s": 10, "t": 1})
+        await processor.process_tick({"p": 101.0, "s": 10, "t": 2})
+        self.assertEqual(bars, [])
 
-        self.assertEqual(first_batch_bars, [])
+        await processor.process_tick({"p": 102.0, "s": 5, "t": 3})
+
         self.assertEqual(
-            second_batch_bars,
+            bars,
             [
                 {
                     "bar_id": 0,
@@ -62,89 +36,68 @@ class DataProcessorTests(unittest.IsolatedAsyncioTestCase):
                     "high": 102.0,
                     "low": 100.0,
                     "close": 102.0,
-                    "volume": 30.0,
-                    "cumulative_delta": 20.0,
-                    "source_processor": CUMULATIVE_VOLUME_SOURCE,
+                    "volume": 25.0,
+                    "cumulative_delta": 15.0,
+                    "source_processor": "dynamic_volume",
                 }
             ],
         )
+        self.assertEqual(processor.rolling_volume.count, 1)
+        self.assertEqual(processor.rolling_volume.mean, 25.0)
 
-    async def test_cumulative_dollar_bar_uses_injected_metric(self) -> None:
-        processor = CumulativeBucketingProcessor(
-            NumericBoundaryProvider(threshold=100.0, metric="dollar_value")
+    async def test_dynamic_volume_switches_to_rolling_threshold_after_bootstrap(
+        self,
+    ) -> None:
+        bars: list[dict] = []
+        processor = DynamicVolumeProcessor(
+            sink=bars,
+            lookback_window=2,
+            initial_volume_floor=10.0,
         )
 
-        await processor([{"p": 10.0, "s": 5, "t": 1}])
-        bars = await processor([{"p": 11.0, "s": 5, "t": 2}])
+        await processor.process_tick({"p": 100.0, "s": 10, "t": 1})
+        await processor.process_tick({"p": 101.0, "s": 20, "t": 2})
+        self.assertEqual(len(bars), 2)
+        self.assertEqual(processor.rolling_volume.count, 2)
+        self.assertEqual(processor.rolling_volume.mean, 15.0)
 
-        self.assertEqual(len(bars), 1)
-        self.assertEqual(bars[0]["bar_id"], 0)
-        self.assertEqual(bars[0]["open"], 10.0)
-        self.assertEqual(bars[0]["close"], 11.0)
-        self.assertEqual(bars[0]["volume"], 10.0)
-        self.assertEqual(bars[0]["source_processor"], CUMULATIVE_VOLUME_SOURCE)
+        await processor.process_tick({"p": 102.0, "s": 1, "t": 3})
 
-    async def test_delta_threshold_inherits_equal_tick_direction(self) -> None:
-        processor = DeltaThresholdProcessor(
-            NumericBoundaryProvider(threshold=9.0, metric="abs_cumulative_delta")
+        self.assertEqual(len(bars), 3)
+        self.assertEqual(bars[-1]["bar_id"], 2)
+        self.assertEqual(bars[-1]["volume"], 1.0)
+        self.assertEqual(bars[-1]["source_processor"], "dynamic_volume")
+
+    async def test_dynamic_volume_accepts_async_sink_with_single_bar_payload(
+        self,
+    ) -> None:
+        received: list[dict] = []
+
+        async def sink(bar: dict) -> None:
+            received.append(bar)
+
+        processor = DynamicVolumeProcessor(
+            sink=sink,
+            lookback_window=1,
+            initial_volume_floor=10.0,
         )
 
-        first_batch_bars = await processor(
-            [
-                {"p": 100.0, "s": 10, "t": 1},
-                {"p": 101.0, "s": 5, "t": 2},
-            ]
-        )
-        second_batch_bars = await processor(
-            [
-                {"p": 101.0, "s": 4, "t": 3},
-            ]
-        )
+        await processor.process_tick({"p": 350.0, "s": 10, "t": 1})
 
-        self.assertEqual(first_batch_bars, [])
-        self.assertEqual(
-            second_batch_bars,
-            [
-                {
-                    "bar_id": 0,
-                    "open": 100.0,
-                    "high": 101.0,
-                    "low": 100.0,
-                    "close": 101.0,
-                    "volume": 19.0,
-                    "cumulative_delta": 9.0,
-                    "source_processor": DELTA_THRESHOLD_SOURCE,
-                }
-            ],
-        )
+        self.assertEqual(len(received), 1)
+        self.assertIsInstance(received[0], dict)
+        self.assertEqual(received[0]["volume"], 10.0)
 
-    async def test_entropy_processor_uses_injected_entropy_gate(self) -> None:
-        processor = InformationEntropyProcessor(
-            BooleanBoundaryProvider(metric="size_entropy", threshold=0.9)
-        )
+    def test_rolling_welford_keeps_only_active_window(self) -> None:
+        rolling = RollingWelford(3)
 
-        first_batch_bars = await processor(
-            [
-                {"p": 100.0, "s": 10, "t": 1},
-                {"p": 101.0, "s": 10, "t": 2},
-            ]
-        )
-        second_batch_bars = await processor(
-            [
-                {"p": 102.0, "s": 20, "t": 3},
-            ]
-        )
+        for value in (1.0, 2.0, 3.0, 4.0):
+            rolling.update(value)
 
-        self.assertEqual(first_batch_bars, [])
-        self.assertEqual(len(second_batch_bars), 1)
-        self.assertEqual(second_batch_bars[0]["bar_id"], 0)
-        self.assertEqual(second_batch_bars[0]["open"], 100.0)
-        self.assertEqual(second_batch_bars[0]["high"], 102.0)
-        self.assertEqual(second_batch_bars[0]["low"], 100.0)
-        self.assertEqual(second_batch_bars[0]["close"], 102.0)
-        self.assertEqual(second_batch_bars[0]["volume"], 40.0)
-        self.assertEqual(second_batch_bars[0]["cumulative_delta"], 30.0)
-        self.assertEqual(second_batch_bars[0]["source_processor"], ENTROPY_SOURCE)
+        self.assertEqual(rolling.count, 3)
+        self.assertAlmostEqual(rolling.mean, 3.0)
+        self.assertAlmostEqual(rolling.variance, 2.0 / 3.0)
+        self.assertAlmostEqual(rolling.std_dev, (2.0 / 3.0) ** 0.5)
 
 
 if __name__ == "__main__":

@@ -50,5 +50,5 @@ This codebase isolates operational code from mathematical and theoretical defini
 ### Active Sprint (Information-Space Migration)
 
 - [ ] **Task 1: Agnostic Raw Stream Digestion (`data_stream.py`, `data_providers.py`, `data_processors.py`)**
-  - **What:** Establish a parallel framework that maps continuous, live market transactions directly into separate processing pipelines.
-  - **Why:** To isolate real-time market micro-events without forcing them into arbitrary human intervals or hardcoded analytical rules, giving us an unbiased canvas to discover mathematically sound features.
+  - **What:** Establish parallel processing pipelines that map raw trades into self-contained Information Bars.
+  - **Shift:** Erase human-inputted boundary constants. Refactor logic to allow the internal data stream's rolling statistics to determine dynamic bar boundaries.

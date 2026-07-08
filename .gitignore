@@ -21,6 +21,7 @@ tests/golden_ohlcv.csv
 # Local Scripts / Tools (unrelated to the project)
 tools/generate_structure.py
 tools/terminal_keys.txt
+tools/file_locations.txt
 
 # IDE / Operating System files
 .vscode/

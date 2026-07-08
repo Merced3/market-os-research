@@ -11,11 +11,7 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from data_processors import (  # noqa: E402
-    cumulative_bucketing_processor,
-    delta_threshold_processor,
-    information_entropy_processor,
-)
+from data_processors import DynamicVolumeProcessor  # noqa: E402
 from data_stream import (  # noqa: E402
     BaseTradeStreamer,
     STANDARD_TICK_KEYS,
@@ -87,11 +83,6 @@ class MockGenericProvider(BaseTradeStreamer):
         return len(raw_message.get("trades", []))
 
 
-class NeverEmitBoundaryProvider:
-    def __call__(self, context: dict[str, Any]) -> bool:
-        return False
-
-
 class DataStreamPipelineTests(unittest.IsolatedAsyncioTestCase):
     async def test_raw_payloads_are_exposed_without_normalization(self) -> None:
         raw_payloads = _build_generic_payloads(total_ticks=12, ticks_per_message=3)
@@ -152,38 +143,29 @@ class DataStreamPipelineTests(unittest.IsolatedAsyncioTestCase):
         tick_queue = TickDeque()
         processor_started = asyncio.Event()
         release_processors = asyncio.Event()
-        received_by_processor: dict[str, list[int]] = {
-            "cumulative": [],
-            "delta": [],
-            "entropy": [],
-        }
+        received_timestamps: list[int] = []
+        emitted_bars: list[dict[str, Any]] = []
+        dynamic_processor = DynamicVolumeProcessor(
+            sink=emitted_bars,
+            lookback_window=3,
+            initial_volume_floor=float(total_ticks * 1_000),
+        )
 
-        def make_processor(name: str, imported_processor):
-            boundary_provider = NeverEmitBoundaryProvider()
-
-            async def processor(batch):
-                await imported_processor(batch, boundary_provider)
-                for tick in batch:
-                    self.assertEqual(set(tick), STANDARD_TICK_KEYS)
-                    self.assertIsInstance(tick["p"], float)
-                    self.assertIsInstance(tick["s"], int)
-                    self.assertIsInstance(tick["t"], int)
-                received_by_processor[name].extend(tick["t"] for tick in batch)
-                processor_started.set()
-                await release_processors.wait()
-
-            return processor
-
-        processors = [
-            make_processor("cumulative", cumulative_bucketing_processor),
-            make_processor("delta", delta_threshold_processor),
-            make_processor("entropy", information_entropy_processor),
-        ]
+        async def processor(batch):
+            for tick in batch:
+                self.assertEqual(set(tick), STANDARD_TICK_KEYS)
+                self.assertIsInstance(tick["p"], float)
+                self.assertIsInstance(tick["s"], int)
+                self.assertIsInstance(tick["t"], int)
+                received_timestamps.append(tick["t"])
+                await dynamic_processor.process_tick(tick)
+            processor_started.set()
+            await release_processors.wait()
 
         consumer_task = asyncio.create_task(
             process_queue_stub(
                 tick_queue,
-                processors=processors,
+                processors=[processor],
                 max_batch_size=64,
             )
         )
@@ -206,8 +188,8 @@ class DataStreamPipelineTests(unittest.IsolatedAsyncioTestCase):
         expected_timestamps = [
             1_800_000_000_000 + tick_id for tick_id in range(total_ticks)
         ]
-        for received_timestamps in received_by_processor.values():
-            self.assertEqual(sorted(received_timestamps), expected_timestamps)
+        self.assertEqual(sorted(received_timestamps), expected_timestamps)
+        self.assertEqual(emitted_bars, [])
 
 
 def _build_generic_payloads(
