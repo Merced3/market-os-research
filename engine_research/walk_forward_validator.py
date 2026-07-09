@@ -1,6 +1,6 @@
 """Walk-forward validation guardrails for Market OS research.
 
-This module serves as the temporal gatekeeper for Milestone 5. It eliminates 
+This module serves as the temporal gatekeeper for Milestone 5. It eliminates # TODO: Needs to change "temporal" because it's timeseries based
 warming distortions by taking a fully formed, continuous binary feature matrix, 
 and splitting it chronologically into training (In-Sample) and testing 
 (Out-Of-Sample) matrix slices.
@@ -8,7 +8,7 @@ and splitting it chronologically into training (In-Sample) and testing
 ---
 
 **Execution Sequence for CodeX:**
-1. Ingest continuous global OHLCV data.
+1. Ingest continuous global OHLCV data. # TODO: Needs to change because it's timeseries based
 2. Generate continuous raw feature streams and downstream Binary Matrix globally.
 3. Split the resulting Binary Matrix chronologically to preserve edge states.
 4. Apply the Variance-Driven Adaptive Filter to dynamically size In-Sample windows.
@@ -53,7 +53,7 @@ from __future__ import annotations
 
 from pathlib import Path
 import sys
-from typing import Dict, List, Mapping, Sequence, Tuple
+from typing import List, Mapping, Sequence, Tuple
 
 import numpy as np
 import pandas as pd
@@ -62,15 +62,10 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from core_shared.config import FRICTION_COST, TIMEFRAMES, X_NUM_SAMPLES, Y_FORWARD_WINDOW
-from core_shared.normalizer import DynamicMathNormalizer, NormalizerConfig
-from engine_research.matrix_builder import BinaryMatrixBuilder, MatrixBuilderConfig
+from core_shared.config import FRICTION_COST, X_NUM_SAMPLES, Y_FORWARD_WINDOW
 from engine_research.pattern_miner import (
-    ForwardOutcomeConfig,
+    FixedHorizonCalculator,
     FrequentPatternMiner,
-    PatternMinerConfig,
-    align_matrix_and_outcomes,
-    build_forward_outcomes,
     build_serial_number,
 )
 
@@ -82,9 +77,9 @@ FORWARD_RESULT_COLUMNS = (
     "support",
     "win_count",
     "win_rate",
-    "avg_mfe",
-    "avg_mae",
-    "avg_abs_mae",
+    "avg_mfe", # I think were changing this metric.
+    "avg_mae", # I think were changing this metric.
+    "avg_abs_mae", # I think were changing this metric.
     "avg_forward_return",
     "gross_edge",
     "net_edge",
@@ -140,7 +135,7 @@ HARD_MIN_TRIGGER_FLOOR = 12
 #    this forces the signal-to-noise ratio to maintain a strict minimum t-statistic of >= 5.0.
 # 2. Strict Confidence Boundary: A t-statistic of 5.0 translates to a confidence level of 
 #    99.99994%. This serves as our primary mathematical shield against data dredging across our 
-#    204,156 combinations.
+#    204,156 combinations.# TODO: Needs to change because we don't have that specific number of combinations anymore.
 # 3. Sensitivity Profile: If loosened to 0.21, you allow random statistical ghosts to pass 
 #    through into the active alpha manifest. If tightened to 0.19, the math demands a t-stat 
 #    so close to perfection that almost all real edges are systematically rejected due to normal 
@@ -203,7 +198,7 @@ def evaluate_adaptive_gate(forward_returns: np.ndarray, net_edge: float) -> bool
 
 def split_walk_forward(
     df: pd.DataFrame,
-    train_ratio: float = 0.70,
+    train_ratio: float = 0.70, # Idk if this is the correct ratio, because I think we might do 50-50 or something different.
 ) -> Tuple[pd.DataFrame, pd.DataFrame]:
     """Chronologically split a dataframe into train and test slices.
 
@@ -325,9 +320,9 @@ def evaluate_forward_performance(
             continue
 
         triggered_outcomes = aligned_outcomes.loc[active_mask]
-        avg_mfe = float(triggered_outcomes["mfe"].mean())
-        avg_mae = float(triggered_outcomes["mae"].mean())
-        avg_abs_mae = float(triggered_outcomes["abs_mae"].mean())
+        avg_mfe = float(triggered_outcomes["mfe"].mean()) # I think were changing this metric.
+        avg_mae = float(triggered_outcomes["mae"].mean()) # I think were changing this metric.
+        avg_abs_mae = float(triggered_outcomes["abs_mae"].mean()) # I think were changing this metric.
         gross_edge = avg_mfe - avg_abs_mae
         net_edge = float(triggered_outcomes["net_edge"].mean())
         forward_returns = triggered_outcomes["forward_return"].to_numpy(
@@ -344,9 +339,9 @@ def evaluate_forward_performance(
                 "support": float(trigger_count / observation_count),
                 "win_count": int(triggered_outcomes["win"].sum()),
                 "win_rate": float(triggered_outcomes["win"].mean()),
-                "avg_mfe": avg_mfe,
-                "avg_mae": avg_mae,
-                "avg_abs_mae": avg_abs_mae,
+                "avg_mfe": avg_mfe, # I think were changing this metric.
+                "avg_mae": avg_mae, # I think were changing this metric.
+                "avg_abs_mae": avg_abs_mae, # I think were changing this metric.
                 "avg_forward_return": float(
                     triggered_outcomes["forward_return"].mean()
                 ),
@@ -374,29 +369,20 @@ def evaluate_forward_performance(
 
 
 def _build_binary_matrix(df: pd.DataFrame) -> pd.DataFrame:
-    normalizer = DynamicMathNormalizer(
-        NormalizerConfig(lookback=_normalizer_lookback(df))
+    raise WalkForwardValidationError(
+        "legacy OHLCV dataframe matrix construction has been removed. "
+        "Build Information-Space binary rows through MatrixBuilder.process_packet()."
     )
-    builder = BinaryMatrixBuilder(
-        normalizer=normalizer,
-        config=MatrixBuilderConfig(),
-    )
-    return builder.build(_frames_by_timeframe(df))
 
 
 def _build_forward_outcomes(df: pd.DataFrame) -> pd.DataFrame:
-    return build_forward_outcomes(
-        df,
-        config=ForwardOutcomeConfig(
-            forward_window=Y_FORWARD_WINDOW,
-            friction_cost=FRICTION_COST,
-        ),
+    return pd.DataFrame(
+        {
+            "forward_return": FixedHorizonCalculator(
+                forward_window=Y_FORWARD_WINDOW,
+            ).calculate(df)
+        }
     )
-
-
-def _frames_by_timeframe(df: pd.DataFrame) -> Dict[str, pd.DataFrame]:
-    return {timeframe: df.copy() for timeframe in TIMEFRAMES}
-
 
 def _apply_adaptive_manifest_filter(
     leaderboard: pd.DataFrame,
@@ -422,9 +408,9 @@ def _apply_adaptive_manifest_filter(
         if not evaluate_adaptive_gate(forward_returns, net_edge):
             continue
 
-        avg_mfe = float(triggered_outcomes["mfe"].mean())
-        avg_mae = float(triggered_outcomes["mae"].mean())
-        avg_abs_mae = float(triggered_outcomes["abs_mae"].mean())
+        avg_mfe = float(triggered_outcomes["mfe"].mean()) # I think were changing this metric.
+        avg_mae = float(triggered_outcomes["mae"].mean()) # I think were changing this metric.
+        avg_abs_mae = float(triggered_outcomes["abs_mae"].mean()) # I think were changing this metric.
         trigger_count = int(active_mask.sum())
 
         record.update(
@@ -434,9 +420,9 @@ def _apply_adaptive_manifest_filter(
                 "support": float(trigger_count / len(aligned_matrix)),
                 "win_count": int(triggered_outcomes["win"].sum()),
                 "win_rate": float(triggered_outcomes["win"].mean()),
-                "avg_mfe": avg_mfe,
-                "avg_mae": avg_mae,
-                "avg_abs_mae": avg_abs_mae,
+                "avg_mfe": avg_mfe, # I think were changing this metric.
+                "avg_mae": avg_mae, # I think were changing this metric.
+                "avg_abs_mae": avg_abs_mae, # I think were changing this metric.
                 "avg_forward_return": float(
                     triggered_outcomes["forward_return"].mean()
                 ),
@@ -501,9 +487,9 @@ def _empty_forward_record(
         "support": 0.0 if observation_count else np.nan,
         "win_count": 0,
         "win_rate": np.nan,
-        "avg_mfe": np.nan,
-        "avg_mae": np.nan,
-        "avg_abs_mae": np.nan,
+        "avg_mfe": np.nan, # I think were changing this metric.
+        "avg_mae": np.nan, # I think were changing this metric.
+        "avg_abs_mae": np.nan, # I think were changing this metric.
         "avg_forward_return": np.nan,
         "gross_edge": np.nan,
         "net_edge": np.nan,
@@ -520,7 +506,7 @@ def _finite_1d_array(values: np.ndarray) -> np.ndarray:
     array = np.asarray(values, dtype=np.float64).reshape(-1)
     return array[np.isfinite(array)]
 
-
+# TODO: Needs to change because I deleted the golden dataset because it was timebased.
 def _load_golden_dataset() -> pd.DataFrame:
     """Helper layout to extract testing dataset safely."""
     csv_path = Path(__file__).resolve().parents[1] / "tests" / "golden_ohlcv.csv"
@@ -534,7 +520,7 @@ def _load_golden_dataset() -> pd.DataFrame:
 
 
 if __name__ == "__main__":
-    golden_df = _load_golden_dataset()
+    golden_df = _load_golden_dataset() # change
     train_slice, test_slice = split_walk_forward(golden_df)
     alpha_manifest = train_alpha_manifest(train_slice)
     forward_results = evaluate_forward_performance(test_slice, alpha_manifest)
