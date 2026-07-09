@@ -12,6 +12,12 @@ if str(PROJECT_ROOT) not in sys.path:
 from data_processors import DynamicVolumeProcessor  # noqa: E402
 from data_transformers import RollingStatisticalTransformer  # noqa: E402
 from engine_research.matrix_builder import MatrixBuilder  # noqa: E402
+from engine_research.pattern_miner import FixedHorizonCalculator  # noqa: E402
+from engine_research.walk_forward_validator import (  # noqa: E402
+    evaluate_forward_performance,
+    split_walk_forward,
+    train_alpha_manifest,
+)
 
 
 class InformationSpacePipelineTests(unittest.IsolatedAsyncioTestCase):
@@ -39,6 +45,58 @@ class InformationSpacePipelineTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(binary_rows[0]["Z_delta_v2_baseline"], 1)
         self.assertEqual(binary_rows[0]["Z_ticks_v2_baseline"], 1)
         self.assertEqual(binary_rows[0]["Z_price_v2_gt_1"], 0)
+
+    async def test_full_system_end_to_end(self) -> None:
+        bars: list[dict] = []
+        binary_rows: list[dict] = []
+        matrix_builder = MatrixBuilder(sink=binary_rows)
+        transformer = RollingStatisticalTransformer(
+            sink=matrix_builder.process_packet,
+            lookback_scales=[2],
+        )
+
+        async def bar_sink(bar: dict) -> None:
+            bars.append(bar)
+            await transformer.process_bar(bar)
+
+        processor = DynamicVolumeProcessor(
+            sink=bar_sink,
+            lookback_window=1,
+            initial_volume_floor=10.0,
+        )
+
+        for tick_id in range(50):
+            await processor.process_tick(
+                {
+                    "p": 100.0 + tick_id,
+                    "s": 10,
+                    "t": 1_900_000_000_000 + tick_id,
+                }
+            )
+
+        self.assertEqual(len(bars), 50)
+        self.assertEqual(len(binary_rows), 50)
+
+        split = split_walk_forward(bars, binary_rows, train_ratio=0.70)
+        outcome_calculator = FixedHorizonCalculator(forward_window=1)
+        alpha_manifest = train_alpha_manifest(
+            train_bars=split.train_bars,
+            train_matrix_rows=split.train_matrix_rows,
+            min_support=12,
+            outcome_calculator=outcome_calculator,
+        )
+        final_manifest = evaluate_forward_performance(
+            test_bars=split.test_bars,
+            test_matrix_rows=split.test_matrix_rows,
+            alpha_manifest=alpha_manifest,
+            outcome_calculator=outcome_calculator,
+        )
+
+        self.assertFalse(alpha_manifest.empty)
+        self.assertFalse(final_manifest.empty)
+        self.assertTrue((final_manifest["variance_gate"] == True).all())
+        self.assertTrue((final_manifest["oos_standard_error"] == 0.0).all())
+        self.assertTrue((final_manifest["oos_net_edge"] > 0.0).all())
 
 
 if __name__ == "__main__":
