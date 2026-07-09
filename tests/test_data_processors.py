@@ -38,6 +38,7 @@ class DataProcessorTests(unittest.IsolatedAsyncioTestCase):
                     "close": 102.0,
                     "volume": 25.0,
                     "cumulative_delta": 15.0,
+                    "tick_count": 3,
                     "source_processor": "dynamic_volume",
                 }
             ],

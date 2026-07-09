@@ -124,6 +124,7 @@ class InformationBarState:
             "close": float(self.close_price),
             "volume": float(self.volume),
             "cumulative_delta": float(self.cumulative_delta),
+            "tick_count": int(self.tick_count),
             "source_processor": self.source_processor,
         }
         self.bar_id += 1
