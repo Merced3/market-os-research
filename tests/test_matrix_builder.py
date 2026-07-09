@@ -1,0 +1,108 @@
+from __future__ import annotations
+
+from pathlib import Path
+import sys
+import unittest
+
+
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+from engine_research.matrix_builder import (  # noqa: E402
+    MatrixBuilder,
+    MatrixBuilderInputError,
+    expected_binary_feature_count,
+)
+
+
+class MatrixBuilderTests(unittest.IsolatedAsyncioTestCase):
+    async def test_process_packet_maps_all_whitepaper_bucket_edges(self) -> None:
+        rows: list[dict] = []
+        builder = MatrixBuilder(sink=rows)
+
+        await builder.process_packet(
+            {
+                "bar_id": 7,
+                "source_processor": "dynamic_volume",
+                "Z_low_v20": -2.0,
+                "Z_low_mid_v20": -1.0,
+                "Z_base_v20": 0.0,
+                "Z_active_v20": 1.0,
+                "Z_burst_v20": 2.0,
+                "Z_outlier_v20": 3.0,
+            }
+        )
+
+        self.assertEqual(len(rows), 1)
+        row = rows[0]
+        self.assertEqual(row["bar_id"], 7)
+        self.assertEqual(row["source_processor"], "dynamic_volume")
+
+        self.assertEqual(row["Z_low_v20_lt_neg2"], 1)
+        self.assertEqual(row["Z_low_v20_lt_neg1"], 0)
+        self.assertEqual(row["Z_low_mid_v20_lt_neg1"], 1)
+        self.assertEqual(row["Z_low_mid_v20_baseline"], 0)
+        self.assertEqual(row["Z_base_v20_baseline"], 1)
+        self.assertEqual(row["Z_active_v20_gt_1"], 1)
+        self.assertEqual(row["Z_active_v20_baseline"], 0)
+        self.assertEqual(row["Z_burst_v20_gt_2"], 1)
+        self.assertEqual(row["Z_burst_v20_gt_1"], 0)
+        self.assertEqual(row["Z_outlier_v20_gt_3"], 1)
+        self.assertEqual(row["Z_outlier_v20_gt_2"], 0)
+
+    async def test_non_finite_z_score_activates_no_bucket(self) -> None:
+        rows: list[dict] = []
+        builder = MatrixBuilder(sink=rows)
+
+        await builder.process_packet(
+            {
+                "bar_id": 1,
+                "source_processor": "dynamic_volume",
+                "Z_price_v20": float("nan"),
+            }
+        )
+
+        feature_values = [
+            value
+            for key, value in rows[0].items()
+            if key not in {"bar_id", "source_processor"}
+        ]
+        self.assertEqual(feature_values, [0, 0, 0, 0, 0, 0])
+
+    async def test_async_sink_receives_single_binary_row_payload(self) -> None:
+        received: list[dict] = []
+
+        async def sink(row: dict) -> None:
+            received.append(row)
+
+        builder = MatrixBuilder(sink=sink)
+        await builder.process_packet(
+            {
+                "bar_id": 2,
+                "source_processor": "dynamic_volume",
+                "Z_ticks_v50": 0.0,
+            }
+        )
+
+        self.assertEqual(len(received), 1)
+        self.assertEqual(received[0]["Z_ticks_v50_baseline"], 1)
+
+    async def test_rejects_unknown_non_metadata_keys(self) -> None:
+        builder = MatrixBuilder(sink=[])
+
+        with self.assertRaises(MatrixBuilderInputError):
+            await builder.process_packet(
+                {
+                    "bar_id": 3,
+                    "source_processor": "dynamic_volume",
+                    "price": 100.0,
+                }
+            )
+
+    def test_expected_binary_feature_count_uses_six_bucket_schema(self) -> None:
+        self.assertEqual(expected_binary_feature_count(3), 18)
+
+
+if __name__ == "__main__":
+    unittest.main()

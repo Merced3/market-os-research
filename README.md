@@ -55,3 +55,6 @@ This codebase isolates operational code from mathematical and theoretical defini
 - [x] **Task 2: Rolling Z-Score Transformations (`data_transformers.py`)**
   - **What:** Construct a microstructural transformer class that consumes completed Information Bars and instantly normalizes Price Velocity, Imbalance Intensity, and Activity Density.
   - **Shift:** Erase historical lookup arrays. Leverage pure multi-scale lookback windows to output unitless statistical z-scores ($Z \in [-4.0, +4.0]$) ready for binary discretization.
+- [x] **Task 3: State-Space Discretization & Binary Matrix Construction (`matrix_builder.py`)**
+  - **The Thesis:** Continuous statistical market states (Z-scores) cannot be combinatorially mined. They must be transformed into a finite, deterministic binary state-space. This converts unpredictable microstructural breathing patterns into a rigid digital grid, allowing the logic engine to efficiently evaluate simultaneous, invariant structural conditions.
+  - **The Shift:** Deprecate legacy time-based indicator arrays (RSI, MACD, Timeframes) and batch Pandas dataframe masking. Refactor the builder into a streaming state-machine that ingests asynchronous Z-score dictionary packets and immediately routes them through static gating buckets to construct an append-only boolean matrix.
