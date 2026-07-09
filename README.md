@@ -47,7 +47,7 @@ This codebase isolates operational code from mathematical and theoretical defini
 - [x] **Milestone 4:** Frequent Itemset Calculation Loop & Leaderboard Ranking (`pattern_miner.py`)
 - [x] **Milestone 5:** Forward-Testing Walk-Forward Verification & Variance-Driven Statistical Guardrails (`walk_forward_validator.py`)
 
-### Active Sprint (Information-Space Migration)
+### Verified Core Architecture (Information-Space Migration Complete)
 
 - [x] **Task 1: Agnostic Raw Stream Digestion (`data_stream.py`, `data_providers.py`, `data_processors.py`)**
   - **What:** Establish parallel processing pipelines that map raw trades into self-contained Information Bars.
@@ -64,3 +64,20 @@ This codebase isolates operational code from mathematical and theoretical defini
 - [x] **Task 5: Walk-Forward Validation & Variance Guardrails (`walk_forward_validator.py`)**
   - **The Thesis:** Patterns discovered in-sample are mathematically guaranteed to contain overfit noise. A structural combination only possesses true alpha if its statistical significance survives across completely unseen, chronologically isolated data blocks. The system must autonomously enforce a strict variance gate ($SE \le 0.20 \times |\text{Net Edge}|$) to graduate signals from the incubator or ruthlessly discard them.
   - **The Shift:** Deprecate static, chronological backtesting. Engineer a dynamic, out-of-sample walk-forward validator that splits the Information-Space matrix, tests the pattern miner's in-sample leaderboard against the unseen out-of-sample environment, and outputs the final, surviving Alpha Manifest.
+
+## Upcoming Sprints (The Path Forward)
+
+### Sprint A: Advanced Y-Axis Alpha (The Adaptive Communication Layer)
+
+- [ ] **Objective:** Upgrade the pattern miner's "USB Port" to calculate forward edges dynamically based on market regimes.
+- [ ] **Action:** Implement the `TripleBarrierCalculator` inside `pattern_miner.py`. Use the asset's rolling volatility ($\sigma$) to create elastic Profit, Loss, and Time-Expiration bands, allowing the system to autonomously adapt its exit rules to changing market speeds.
+
+### Sprint B: Data Persistence & Execution Handoff
+
+- [ ] **Objective:** Give the Research Engine a permanent memory to bridge the gap between historical research and live execution.
+- [ ] **Action:** Engineer `database_adapter.py` using SQLite/PostgreSQL to permanently store out-of-sample Alpha Manifests, including their serial numbers, asset tags, and expiry dates.
+
+### Sprint C: The Monte Carlo Stress-Tester (Fuzzing)
+
+- [ ] **Objective:** Prove the asynchronous pipeline is bulletproof against real-world exchange failures.
+- [ ] **Action:** Upgrade the `simulate` mode in `live_data.py` to act as a Monte Carlo data poisoner—intentionally injecting flash-crashes, missing timestamps, and liquidity vacuums to stress-test the `DynamicVolumeProcessor`.
