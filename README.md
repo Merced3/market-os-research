@@ -70,7 +70,8 @@ This codebase isolates operational code from mathematical and theoretical defini
 - [x] **Sprint A:** Advanced Y-Axis Alpha (The Adaptive Communication Layer):
   - **Objective:** Upgrade the pattern miner's "USB Port" to calculate forward edges dynamically based on market regimes.
   - **Action:** Implement the `TripleBarrierCalculator` inside `pattern_miner.py`. Use the asset's rolling volatility ($\sigma$) to create elastic Profit, Loss, and Time-Expiration bands, allowing the system to autonomously adapt its exit rules to changing market speeds.
-- [ ] **Sprint B:** Data Persistence & Execution Handoff
+  - **Future Note:** Could implement a trailing stop plug in for the miner.
+- [x] **Sprint B:** Data Persistence & Execution Handoff
   - **Objective:** Give the Research Engine a permanent memory to bridge the gap between historical research and live execution.
   - **Action:** Engineer `database_adapter.py` using SQLite/PostgreSQL to permanently store out-of-sample Alpha Manifests, including their serial numbers, asset tags, and expiry dates.
 - [ ] **Sprint C:** The Monte Carlo Stress-Tester (Fuzzing)
