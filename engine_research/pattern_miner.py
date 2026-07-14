@@ -3,8 +3,8 @@
 This module consumes completed Information Bars and synchronized binary matrix
 rows. It does not calculate indicators, inspect clock-time candles, or own the
 definition of forward outcomes. Y-axis labeling is delegated to an injected
-`ForwardOutcomeCalculator` strategy so the miner can later accept Triple-Barrier
-labeling without changing its combinatorial engine.
+`ForwardOutcomeCalculator` strategy, allowing fixed-horizon and volatility-scaled
+Triple-Barrier labeling without changing the combinatorial engine.
 """
 
 from __future__ import annotations
@@ -12,8 +12,10 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 import itertools
+from numbers import Real
 from typing import Iterable, List, Mapping, Sequence, Tuple
 
+import numpy as np
 import pandas as pd
 
 
@@ -58,6 +60,82 @@ class FixedHorizonCalculator(ForwardOutcomeCalculator):
 
         close = pd.to_numeric(bars_df["close"], errors="coerce").astype("float64")
         return (close.shift(-self.forward_window) - close).rename("forward_outcome")
+
+
+@dataclass(frozen=True)
+class TripleBarrierCalculator(ForwardOutcomeCalculator):
+    """Volatility-scaled first-touch labeling over Information-Space bars."""
+
+    volatility_window: int = 100
+    profit_multiplier: float = 2.0
+    stop_multiplier: float = 1.0
+    time_horizon: int = 30
+
+    def __post_init__(self) -> None:
+        _require_positive_int(self.volatility_window, "volatility_window")
+        _require_positive_number(self.profit_multiplier, "profit_multiplier")
+        _require_positive_number(self.stop_multiplier, "stop_multiplier")
+        _require_positive_int(self.time_horizon, "time_horizon")
+
+    def calculate(self, bars_df: pd.DataFrame) -> pd.Series:
+        if "close" not in bars_df.columns:
+            raise PatternMinerInputError("bars must include a close column.")
+
+        close = pd.to_numeric(bars_df["close"], errors="coerce").astype("float64")
+        rolling_std = close.diff().rolling(self.volatility_window).std()
+        profit_target = self.profit_multiplier * rolling_std
+        stop_target = self.stop_multiplier * rolling_std
+
+        close_values = close.to_numpy(dtype="float64", copy=False)
+        profit_values = profit_target.to_numpy(dtype="float64", copy=False)
+        stop_values = stop_target.to_numpy(dtype="float64", copy=False)
+        outcomes = np.full(close_values.shape, np.nan, dtype="float64")
+        unresolved = (
+            np.isfinite(close_values)
+            & np.isfinite(profit_values)
+            & np.isfinite(stop_values)
+        )
+
+        # Each iteration evaluates one future offset across every row at once.
+        # Removing resolved rows from later offsets preserves first-touch order.
+        for offset in range(1, self.time_horizon + 1):
+            if offset >= close_values.size or not unresolved.any():
+                break
+
+            future_change = np.full(close_values.shape, np.nan, dtype="float64")
+            future_change[:-offset] = (
+                close_values[offset:] - close_values[:-offset]
+            )
+            finite_path = np.isfinite(future_change)
+            profit_breach = (
+                unresolved & finite_path & (future_change >= profit_values)
+            )
+            stop_breach = (
+                unresolved
+                & finite_path
+                & ~profit_breach
+                & (future_change <= -stop_values)
+            )
+
+            outcomes[profit_breach] = profit_values[profit_breach]
+            outcomes[stop_breach] = -stop_values[stop_breach]
+            unresolved &= ~(profit_breach | stop_breach)
+
+        expiration_change = np.full(close_values.shape, np.nan, dtype="float64")
+        if self.time_horizon < close_values.size:
+            expiration_change[: -self.time_horizon] = (
+                close_values[self.time_horizon :]
+                - close_values[: -self.time_horizon]
+            )
+        expiration_rows = unresolved & np.isfinite(expiration_change)
+        outcomes[expiration_rows] = expiration_change[expiration_rows]
+
+        return pd.Series(
+            outcomes,
+            index=bars_df.index,
+            name="forward_outcome",
+            dtype="float64",
+        )
 
 
 class FrequentPatternMiner:
@@ -250,12 +328,23 @@ def _require_positive_int(value: int, name: str) -> None:
         raise PatternMinerInputError(f"{name} must be a positive integer.")
 
 
+def _require_positive_number(value: float, name: str) -> None:
+    if (
+        not isinstance(value, Real)
+        or isinstance(value, bool)
+        or not np.isfinite(float(value))
+        or value <= 0.0
+    ):
+        raise PatternMinerInputError(f"{name} must be a positive finite number.")
+
+
 __all__ = [
     "FixedHorizonCalculator",
     "ForwardOutcomeCalculator",
     "FrequentPatternMiner",
     "LEADERBOARD_COLUMNS",
     "PatternMinerInputError",
+    "TripleBarrierCalculator",
     "build_serial_number",
     "mine_patterns",
 ]

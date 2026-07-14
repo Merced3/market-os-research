@@ -15,6 +15,7 @@ from engine_research.pattern_miner import (  # noqa: E402
     FixedHorizonCalculator,
     FrequentPatternMiner,
     PatternMinerInputError,
+    TripleBarrierCalculator,
     build_serial_number,
 )
 
@@ -30,6 +31,45 @@ class PatternMinerTests(unittest.TestCase):
         self.assertEqual(outcome.iloc[1], 3.0)
         self.assertTrue(pd.isna(outcome.iloc[2]))
         self.assertTrue(pd.isna(outcome.iloc[3]))
+
+    def test_triple_barrier_calculator_labels_first_touch_and_expiration(
+        self,
+    ) -> None:
+        bars_df = pd.DataFrame(
+            {
+                "close": [
+                    100.0,
+                    100.0,
+                    101.0,
+                    103.0,
+                    103.5,
+                    104.25,
+                    104.25,
+                    105.25,
+                    107.25,
+                    106.75,
+                    106.0,
+                    106.0,
+                    107.0,
+                    109.0,
+                    109.25,
+                    108.6,
+                ]
+            }
+        )
+        calculator = TripleBarrierCalculator(
+            volatility_window=3,
+            profit_multiplier=1.0,
+            stop_multiplier=1.0,
+            time_horizon=2,
+        )
+
+        outcomes = calculator.calculate(bars_df)
+
+        self.assertTrue(outcomes.iloc[:3].isna().all())
+        self.assertAlmostEqual(outcomes.iloc[3], 1.0)  # Upper barrier.
+        self.assertAlmostEqual(outcomes.iloc[8], -1.0)  # Lower barrier.
+        self.assertAlmostEqual(outcomes.iloc[13], -0.4)  # Horizon expiration.
 
     def test_mine_patterns_ranks_pairs_and_triplets_by_average_forward_return(
         self,
