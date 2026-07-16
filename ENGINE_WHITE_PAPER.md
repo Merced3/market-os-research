@@ -267,32 +267,3 @@ Because the research engine operates exclusively within an information-space arr
 
 * **The Risk:** While volume bars perfectly normalize transaction density per row, they create massive distortions in chronological time. During institutional liquidation events, 50 volume bars may execute within 60 seconds of human clock-time. Conversely, during low-liquidity periods, 50 volume bars may stretch across multiple hours. Because the forward scanning horizon is fixed strictly to a row count (`BAR_EXHAUST_LIMIT = 50`), a pattern that activates immediately prior to a low-liquidity block is structurally starved of the directional momentum required to breach a horizontal barrier, causing an artificial inflation of stagnant ($0$) labels.
 * **The Structural Mitigation:** The leaderboard engine tracks the Information Density Skew of each serialized pattern. If a pattern's historical label distribution shows a high-density cluster of neutral ($0$) outcomes tracking low-liquidity bar intervals, its alpha score is penalized. This ensures the manifest prioritizes patterns whose information horizons resolve cleanly within high-velocity order queues.
-
-## 8. Development Roadmap & Engineering Lineage
-
-To defend against architectural drift and provide clear context for future codebase audits, the development roadmap is explicitly decoupled into historical foundational phases and the current active production track.
-
-### Phase 1: The Legacy Foundation (The Retail Blueprint) — CLOSED
-
-*This phase successfully proved the core computational viability of the matrix structures, itertools logic pipelines, and structural pattern discovery loops using legacy, clock-time retail data assumptions.*
-
-- [x] **Milestone 1:** Build the abstract configuration engine using combinatorial itertools (`config.py`).
-- [x] **Milestone 2:** Develop the math normalizer module to ingest raw OHLCV updates and calculate rolling Z-scores dynamically.
-- [x] **Milestone 3:** Create the in-memory binary matrix matrix builder (`matrix_builder.py`).
-- [x] **Milestone 4:** Integrate the Frequent Pattern calculation loop for strategy ranking (`pattern_miner.py`).
-- [x] **Milestone 5:** Implement the rolling Out-of-Sample validation guardrails and Variance-Driven Adaptive Filter (`walk_forward_validator.py`).
-
-### Phase 2: The High-Dimensional Upgrade (The Information-Space Pivot) — ACTIVE
-
-*The current active development stream. This phase completely strips out legacy temporal filters and upgrades all inherited modules from Phase 1 to operate strictly within unitless Volume-Bar Information Space with full variance guardrails.*
-
-- [/] **Milestone 5: Information-Space Core Upgrade & Vectorized Slicing**
-  *Gutted raw time-bar ingestion in favor of strict volume-bar sequence arrays. Implemented an asynchronous, decoupled ingestion layer (`data_streamer.py`) utilizing a high-speed thread-safe queue to isolate live Polygon `T.<ticker>` tick delivery from multi-threaded digestion processors. Hardcoded boundary protections inside the matrix builder to prevent partial forward-testing slices on array trailing edges.*
-- [ ] **Milestone 6: Triple-Barrier Path Labeling & Lockout Infrastructure**
-  *Implemented the Step 1 and Step 2 Y-axis engine. Built the rolling $\sigma_{100}$ elastic band logic and engineered the Serial Multi-Activation Lockout Window to enforce independent outcome observations.*
-- [ ] **Milestone 7: Variance-Driven Adaptive Filter Integration (`walk_forward_validator.py`)**
-  *Program the graduation incubator. Implement the mathematical stopping parameters ($HARD\_MIN\_TRIGGER\_FLOOR = 12$, $HARD\_MAX\_TRIGGER\_CEILING = 200$), define the explicit non-parametric Net Edge calculation, and enforce the $SE \le 0.20 \times |\text{Net Edge}|$ stability gate.*
-- [ ] **Milestone 8: Out-of-Sample Walk-Forward Leaderboard & Guardrails**
-  *Develop the automated Phase 4 leaderboard tracking suite. Construct the automated evaluation matrix that validates graduated alpha manifest serial numbers across independent, unseen downstream blocks of the database array to filter out data-mining ghosts.*
-- [ ] **Milestone 9: Microstructural Systemic Risk Mitigation Suite**
-  *Hardcode the `MIN_VOLATILITY_THRESHOLD` filter into `config.py` to immunize barrier scaling against sub-penny quote noise during extreme market compression, and integrate Information Density Skew tracking to penalize temporal stagnation.*
