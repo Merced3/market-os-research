@@ -24,10 +24,14 @@ from __future__ import annotations
 from collections import deque
 from dataclasses import dataclass, field
 import inspect
-from math import log2
+from math import isfinite, log2
 from typing import Any, Awaitable, Callable, Dict, List, Mapping, Optional, Sequence, Union
 
+from core_shared.system_logger import get_system_logger
 from data_stream import DataStreamError
+
+
+logger = get_system_logger(__name__)
 
 
 Tick = Mapping[str, Any]
@@ -157,7 +161,10 @@ def _validate_tick(tick: Tick) -> None:
 
 
 def _tick_price(tick: Tick) -> float:
-    return float(tick["p"])
+    price = float(tick["p"])
+    if not isfinite(price):
+        raise DataStreamError("tick price must be finite.")
+    return price
 
 
 def _tick_size(tick: Tick) -> float:
@@ -296,16 +303,24 @@ class DynamicVolumeProcessor:
         self.initial_volume_floor = float(initial_volume_floor)
         self.state = InformationBarState(self.SOURCE_PROCESSOR)
         self.rolling_volume = RollingWelford(lookback_window)
+        self.dropped_ticks_count = 0
 
     async def process_tick(self, tick: Tick) -> None:
         """Process one standardized tick and emit a bar when volume completes."""
-        _validate_tick(tick)
-        self.state.observe(tick)
+        try:
+            _validate_tick(tick)
+            self.state.observe(tick)
 
-        if self.state.volume >= self._completion_threshold:
-            completed_bar = self.state.emit_bar()
-            self.rolling_volume.update(float(completed_bar["volume"]))
-            await self._emit(completed_bar)
+            if self.state.volume >= self._completion_threshold:
+                completed_bar = self.state.emit_bar()
+                self.rolling_volume.update(float(completed_bar["volume"]))
+                await self._emit(completed_bar)
+        except Exception as exc:
+            self.dropped_ticks_count += 1
+            logger.warning(
+                f"Dropped invalid tick: {exc}; raw_tick={tick!r}"
+            )
+            return
 
     @property
     def _completion_threshold(self) -> float:

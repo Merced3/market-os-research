@@ -16,7 +16,7 @@ __pycache__/
 *.parquet
 *.json
 !package.json # Keep if you have specific configurations, otherwise leave out
-tests/golden_ohlcv.csv
+telemetry.log
 
 # Local Scripts / Tools (unrelated to the project)
 tools/generate_structure.py

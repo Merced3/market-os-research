@@ -3,12 +3,14 @@ from __future__ import annotations
 from pathlib import Path
 import sys
 import unittest
+from unittest.mock import patch
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
+import data_processors  # noqa: E402
 from data_processors import DynamicVolumeProcessor, RollingWelford  # noqa: E402
 
 
@@ -88,6 +90,32 @@ class DataProcessorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(received), 1)
         self.assertIsInstance(received[0], dict)
         self.assertEqual(received[0]["volume"], 10.0)
+
+    async def test_dynamic_volume_drops_and_logs_corrupted_ticks(self) -> None:
+        bars: list[dict] = []
+        processor = DynamicVolumeProcessor(
+            sink=bars,
+            lookback_window=1,
+            initial_volume_floor=10.0,
+        )
+        corrupted_ticks = (
+            {"p": 100.0, "s": -5, "t": 1},
+            {"p": float("nan"), "s": 10, "t": 2},
+        )
+
+        with patch.object(data_processors.logger, "warning") as warning:
+            for tick in corrupted_ticks:
+                await processor.process_tick(tick)
+
+        self.assertEqual(processor.dropped_ticks_count, 2)
+        self.assertEqual(warning.call_count, 2)
+        self.assertEqual(bars, [])
+        self.assertEqual(processor.state.tick_count, 0)
+
+        for call, tick in zip(warning.call_args_list, corrupted_ticks):
+            message = call.args[0]
+            self.assertIn("Dropped invalid tick", message)
+            self.assertIn(repr(tick), message)
 
     def test_rolling_welford_keeps_only_active_window(self) -> None:
         rolling = RollingWelford(3)
