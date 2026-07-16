@@ -74,6 +74,6 @@ This codebase isolates operational code from mathematical and theoretical defini
 - [x] **Sprint B:** Data Persistence & Execution Handoff
   - **Objective:** Give the Research Engine a permanent memory to bridge the gap between historical research and live execution.
   - **Action:** Engineer `database_adapter.py` using SQLite/PostgreSQL to permanently store out-of-sample Alpha Manifests, including their serial numbers, asset tags, and expiry dates.
-- [ ] **Sprint C:** The Monte Carlo Stress-Tester (Fuzzing)
+- [x] **Sprint C:** The Monte Carlo Stress-Tester (Fuzzing)
   - **Objective:** Prove the asynchronous pipeline is bulletproof against real-world exchange failures.
   - **Action:** Upgrade the `simulate` mode in `live_data.py` to act as a Monte Carlo data poisoner—intentionally injecting flash-crashes, missing timestamps, and liquidity vacuums to stress-test the `DynamicVolumeProcessor`.

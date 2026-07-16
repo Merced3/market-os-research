@@ -20,6 +20,8 @@ Usage examples:
     python tools/live_data.py --mode raw --symbol SPY --provider polygon
     python tools/live_data.py --mode raw --symbol SPY --provider alpaca
     python tools/live_data.py --mode simulate --symbol QQQ
+    python tools/live_data.py --mode simulate --symbol QQQ --fuzz
+    python tools/live_data.py --mode stress_test --symbol QQQ --fuzz
     python tools/live_data.py --mode switch --provider polygon
 
 Modes:
@@ -34,7 +36,12 @@ Modes:
 
     simulate
         Bypass the network layer and inject realistic synthetic ticks directly
-        into `TickDeque` to exercise the display path offline.
+        into `TickDeque` to exercise the display path offline. Add `--fuzz` to
+        independently inject malformed prices, sizes, and timestamps.
+
+    stress_test
+        Feed synthetic ticks directly through the Information-Space processor,
+        transformer, and matrix builder without queue or terminal rendering.
 
     switch
         Explicit async placeholder for future multi-provider hotkey routing and
@@ -53,7 +60,7 @@ import random
 import sys
 import time
 from types import TracebackType
-from typing import Any, Awaitable, Callable, Iterable, Optional
+from typing import Any, AsyncIterator, Awaitable, Callable, Iterable, Optional
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -69,6 +76,9 @@ from data_providers import (  # noqa: E402
     create_trade_streamer_from_env,
 )
 from data_stream import DataStreamError, TickDeque, ingest_trade_stream  # noqa: E402
+from data_processors import DynamicVolumeProcessor  # noqa: E402
+from data_transformers import RollingStatisticalTransformer  # noqa: E402
+from engine_research.matrix_builder import MatrixBuilder  # noqa: E402
 
 
 DEFAULT_PROVIDER = DEFAULT_DATA_PROVIDER
@@ -76,6 +86,12 @@ DEFAULT_SYMBOL = DEFAULT_TARGET_SYMBOL
 DEFAULT_SIMULATION_PRICE = 350.0
 SIMULATION_MIN_DELAY_SECONDS = 0.02
 SIMULATION_MAX_DELAY_SECONDS = 0.05
+FUZZ_MUTATION_PROBABILITY = 0.05
+FUZZ_FLASH_CRASH_MIN_MULTIPLIER = 0.20
+FUZZ_FLASH_CRASH_MAX_MULTIPLIER = 0.80
+FUZZ_NEGATIVE_SIZE_MAX = 1_000
+FUZZ_TIME_WARP_MIN_SECONDS = 5
+FUZZ_TIME_WARP_MAX_SECONDS = 60
 CLEAN_CONNECTION_INIT_WINDOW_SECONDS = 2.0
 ASYNCIO_TEARDOWN_FILES = ("asyncio/sslproto.py", "asyncio/proactor_events.py")
 
@@ -104,7 +120,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--mode",
-        choices=("raw", "clean", "simulate", "switch"),
+        choices=("raw", "clean", "simulate", "stress_test", "switch"),
         default="clean",
         help="Execution mode. Defaults to clean.",
     )
@@ -117,6 +133,12 @@ def build_parser() -> argparse.ArgumentParser:
         "--provider",
         default=None,
         help=f"Market data provider. Defaults to {DEFAULT_PROVIDER}.",
+    )
+    parser.add_argument(
+        "--fuzz",
+        action="store_true",
+        default=False,
+        help="Inject independent Monte Carlo anomalies in simulation modes.",
     )
     return parser
 
@@ -172,7 +194,11 @@ async def run_clean_mode(symbol: str, provider: str) -> None:
         print("\nClean stream shutdown complete.")
 
 
-async def run_simulate_mode(symbol: str, provider: str) -> None:
+async def run_simulate_mode(
+    symbol: str,
+    provider: str,
+    fuzz: bool = False,
+) -> None:
     del provider
 
     tick_queue = TickDeque()
@@ -183,10 +209,14 @@ async def run_simulate_mode(symbol: str, provider: str) -> None:
             tick_queue=tick_queue,
             stop_event=stop_event,
             symbol=symbol,
+            fuzz=fuzz,
         )
     )
 
-    print(f"Starting offline tick simulation for {symbol}.")
+    simulation_label = (
+        "Monte Carlo fuzz simulation" if fuzz else "offline tick simulation"
+    )
+    print(f"Starting {simulation_label} for {symbol}.")
     print("Press Ctrl+C to exit cleanly.\n")
 
     try:
@@ -200,6 +230,39 @@ async def run_simulate_mode(symbol: str, provider: str) -> None:
         tick_queue.close()
         await _cancel_tasks((simulator_task,))
         print("\nSimulation shutdown complete.")
+
+
+async def run_stress_test_mode(symbol: str, fuzz: bool) -> None:
+    """Drive synthetic ticks through the real Information-Space pipeline."""
+
+    del symbol
+
+    matrix_rows: list[dict[str, Any]] = []
+    matrix_builder = MatrixBuilder(sink=matrix_rows)
+    transformer = RollingStatisticalTransformer(
+        sink=matrix_builder.process_packet,
+        lookback_scales=[2],
+    )
+    processor = DynamicVolumeProcessor(
+        sink=transformer.process_bar,
+        lookback_window=1,
+        initial_volume_floor=10.0,
+    )
+
+    stop_event = asyncio.Event()
+    count = 0
+    try:
+        async for tick in _synthetic_tick_generator(stop_event, fuzz=fuzz):
+            await processor.process_tick(tick)
+            count += 1
+            if count % 1_000 == 0:
+                print(
+                    f"Processed {count} fuzzed ticks... "
+                    f"Matrix rows: {len(matrix_rows)}",
+                    end="\r",
+                )
+    finally:
+        stop_event.set()
 
 
 async def run_switch_mode(symbol: str, provider: str) -> None:
@@ -294,21 +357,17 @@ async def _inject_simulated_ticks(
     tick_queue: TickDeque,
     stop_event: asyncio.Event,
     symbol: str,
+    fuzz: bool = False,
 ) -> None:
     del symbol
 
-    price = DEFAULT_SIMULATION_PRICE
-    size_choices = (1, 5, 10, 25, 50, 100, 200, 500)
-    size_weights = (20, 24, 22, 14, 9, 6, 3, 2)
-
     try:
-        while not stop_event.is_set() and not tick_queue.closed:
-            price = max(0.01, price + random.gauss(0.0, 0.018))
-            tick = {
-                "p": round(price, 4),
-                "s": int(random.choices(size_choices, weights=size_weights, k=1)[0]),
-                "t": int(time.time() * 1000),
-            }
+        async for tick in _synthetic_tick_generator(
+            stop_event=stop_event,
+            fuzz=fuzz,
+        ):
+            if tick_queue.closed:
+                break
             tick_queue.append(tick)
             await asyncio.sleep(
                 random.uniform(
@@ -318,6 +377,59 @@ async def _inject_simulated_ticks(
             )
     finally:
         tick_queue.close()
+
+
+async def _synthetic_tick_generator(
+    stop_event: asyncio.Event,
+    fuzz: bool = False,
+) -> AsyncIterator[dict[str, Any]]:
+    """Yield realistic ticks, optionally mutated by independent fuzz channels."""
+
+    price = DEFAULT_SIMULATION_PRICE
+    size_choices = (1, 5, 10, 25, 50, 100, 200, 500)
+    size_weights = (20, 24, 22, 14, 9, 6, 3, 2)
+
+    while not stop_event.is_set():
+        price = max(0.01, price + random.gauss(0.0, 0.018))
+        tick = {
+            "p": round(price, 4),
+            "s": int(random.choices(size_choices, weights=size_weights, k=1)[0]),
+            "t": int(time.time() * 1000),
+        }
+        if fuzz:
+            tick = _apply_fuzz_mutations(tick)
+
+        yield tick
+
+
+def _apply_fuzz_mutations(tick: dict[str, Any]) -> dict[str, Any]:
+    """Apply independent Monte Carlo corruption channels to one tick copy."""
+
+    mutated = dict(tick)
+
+    if random.random() < FUZZ_MUTATION_PROBABILITY:
+        if random.random() < 0.5:
+            mutated["p"] = float("nan")
+        else:
+            mutated["p"] = float(mutated["p"]) * random.uniform(
+                FUZZ_FLASH_CRASH_MIN_MULTIPLIER,
+                FUZZ_FLASH_CRASH_MAX_MULTIPLIER,
+            )
+
+    if random.random() < FUZZ_MUTATION_PROBABILITY:
+        if random.random() < 0.5:
+            mutated["s"] = 0
+        else:
+            mutated["s"] = -random.randint(1, FUZZ_NEGATIVE_SIZE_MAX)
+
+    if random.random() < FUZZ_MUTATION_PROBABILITY:
+        warped_seconds = random.randint(
+            FUZZ_TIME_WARP_MIN_SECONDS,
+            FUZZ_TIME_WARP_MAX_SECONDS,
+        )
+        mutated["t"] = int(mutated["t"]) - (warped_seconds * 1_000)
+
+    return mutated
 
 
 def _attach_single_tick_append(tick_queue: TickDeque) -> None:
@@ -386,10 +498,16 @@ async def async_main(argv: Optional[list[str]] = None) -> None:
     symbol = args.symbol.strip().upper()
     _apply_cli_environment(symbol=symbol, provider=provider)
 
+    if args.mode == "simulate":
+        await run_simulate_mode(symbol, provider, fuzz=args.fuzz)
+        return
+    if args.mode == "stress_test":
+        await run_stress_test_mode(symbol, fuzz=args.fuzz)
+        return
+
     mode_runners: dict[str, Callable[[str, str], Awaitable[None]]] = {
         "raw": run_raw_mode,
         "clean": run_clean_mode,
-        "simulate": run_simulate_mode,
         "switch": run_switch_mode,
     }
     await mode_runners[args.mode](symbol, provider)
