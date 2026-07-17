@@ -81,31 +81,37 @@ To defend against architectural drift and provide clear context for future codeb
 
 ### Phase 3: Robustness & Microstructural Integrity — ACTIVE
 
-*Focusing on immunizing the pipeline against exchange-level anomalies and verifying the structural stability of the engine in a continuous 24/7 runtime environment.*
+*Focusing on immunizing the pipeline against exchange-level anomalies, bounding the system's hardware resource footprint, and verifying continuous 24/7 structural stability.*
 
-- [x] **Milestone: The Chaos Harness (Monte Carlo Stress-Testing)**
-  - **The Thesis:** *Deterministic unit tests only catch the bugs the developer already thought of. To guarantee true systemic stability, the engine requires a dynamic, high-speed testing environment (a "Chaos Monkey"). By engineering a pluggable stress-tester that bombards any module (processors, transformers, matrices) with millions of poisoned, fuzzed ticks at maximum CPU speed, we can proactively discover mathematical breaking points before they occur in live markets.*
+- [x] **Milestone: The Stochastic Stress Harness**
+  - **The Thesis:** *Deterministic unit tests only catch anticipated logical errors. To guarantee systemic stability, the engine requires a dynamic, high-speed execution environment capable of generating infinite edge-cases. By engineering a pluggable stress-tester that bombards ingestion modules with millions of poisoned, fuzzed ticks at maximum CPU throughput, we mathematically surface breaking points prior to live deployment.*
   - **Tasks:**
-    - [x] **Stochastic Fuzzer:** Implement a Monte Carlo anomaly generator in `live_data.py` (`--fuzz`) capable of injecting NaNs, negative volumes, and flash-crashes into standard tick streams.
-    - [x] **High-Speed Pluggable Pipeline:** Engineer the `--mode stress_test` execution path to completely bypass terminal UI rendering, feeding fuzzed ticks directly into the modular engine components at maximum hardware throughput.
+    - [x] **Stochastic Fuzzer:** Implemented a Monte Carlo anomaly generator (`--fuzz`) to inject non-finite prices, negative volumes, and liquidity vacuums into standard tick streams.
+    - [x] **High-Speed Execution Pipeline:** Engineered the `--mode stress_test` execution path to bypass terminal I/O, routing fuzzed ticks directly into the active processor chain.
 
 - [x] **Milestone: Resilience to Microstructural Noise**
-  - **The Thesis:** *Financial data is structurally "dirty." Exchanges output corrupted packets, gaps, and noise. If the math engine consumes this "dirty" data without validation, it creates "Data Ghosts"—false patterns born from bad inputs rather than market reality. The system must immunize its core logic by treating the ingestion layer as a hostile, untrusted environment.*
+  - **The Thesis:** *Financial data feeds are structurally unclean. Exchanges output corrupted packets, gaps, and sequencing errors. If the core math engine consumes this data without validation, it generates "Data Ghosts"—false state combinations born from bad inputs rather than market reality. The system must immunize its ingestion layer by treating all incoming websocket data as hostile.*
   - **Tasks:**
-    - [x] **Fault-Tolerant Ingestion Pipeline:** Refactor `process_tick` in `data_processors.py` to act as a shock-absorber for poisoned ticks.
-    - [x] **Centralized Dead-Letter Telemetry:** Decouple error logging via `core_shared/system_logger.py` to maintain terminal speed while auditing failures.
+    - [x] **Fault-Tolerant Ingestion:** Refactored `process_tick` in `DynamicVolumeProcessor` to act as an asynchronous shock-absorber for malformed payloads.
+    - [x] **Centralized Dead-Letter Telemetry:** Engineered `core_shared/system_logger.py` to decouple anomaly auditing, capturing raw payload failures in `telemetry.log` without degrading terminal render speeds.
 
 - [ ] **Milestone: Temporal Stagnation & Feed Health**
-  - **The Thesis:** *Information-Space (Volume Bars) is disconnected from chronological time. If the raw data feed stalls or latency spikes, the engine has no intrinsic "clock" to realize it is frozen. It will simply wait forever for the next tick. The engine requires an external heartbeat monitor to verify that its view of the market is "fresh" and not stale.*
+  - **The Thesis:** *Because Information-Space (Volume Bars) is completely decoupled from chronological time, the engine possesses no intrinsic temporal awareness. If the raw websocket feed silently stalls or drops, the pipeline will infinitely await the next tick without raising an error. The system requires an external, time-aware supervisor to guarantee its market view remains synchronized with the live exchange.*
   - **Tasks:**
-    - [ ] **Watchdog Ingestion Monitor:** Implement an asynchronous heartbeat monitor that tracks `last_tick_timestamp` and raises a system-level alert if data staleness exceeds a specific threshold (e.g., 500ms).
+    - [ ] **Watchdog Ingestion Monitor:** Implement an asynchronous heartbeat loop that continuously evaluates `last_tick_timestamp` against the system clock, raising a critical alert if data staleness exceeds the maximum acceptable latency threshold (e.g., 500ms).
 
 - [ ] **Milestone: State-Space Memory & Resource Lifecycle**
-  - **The Thesis:** *The engine calculates rolling statistics and manages matrix buffers that theoretically run for days. If objects in the ingestion pipeline do not perfectly rotate or flush their state (Memory Leaks), the system will eventually exceed its RAM allocation, causing an Out-of-Memory crash. Stability is only achieved when the engine's memory footprint is deterministic and flat.*
+  - **The Thesis:** *Continuous ingestion pipelines theoretically run for months without termination. If state-tracking objects (matrices, tick buffers) utilize unbounded dynamic arrays (e.g., Python `list`), the memory allocation will scale linearly until the operating system executes a fatal Out-Of-Memory (OOM) termination. System stability requires a strictly bounded, deterministic memory footprint.*
   - **Tasks:**
-    - [ ] **Object Lifecycle Audit:** Verify that all `RollingWelford` and `TickDeque` objects are explicitly rotated or cleared when a bar is emitted or a stream resets.
-    - [ ] **Memory Footprint Benchmark:** Establish a long-term (24-hour) stress test to measure heap usage and ensure it remains stable.
+    - [ ] **Ring Buffer Matrix Restructuring:** Refactor the core `MatrixBuilder` sink from an infinite `list` to a `collections.deque` with a strict `maxlen`, automatically flushing expired volume-bar states from RAM.
+    - [ ] **Object Lifecycle Audit:** Verify that all `RollingWelford` instances appropriately release stale references and maintain horizontal heap allocation during extended stress-test simulations.
+
+- [ ] **Milestone: State Recovery & The Warm Boot**
+  - **The Thesis:** *The engine calculates unitless states using a trailing sample of historical bars (e.g., a 100-bar lookback for Z-scores). If the active server process crashes or restarts, this rolling short-term memory is destroyed. Upon restart, the engine would be mathematically "blind," forced to sit idle for hours until 100 new volume bars are generated to repopulate the rolling statistics. The system must persist its calculation state to disk to allow for instantaneous resumption of logic.*
+  - **Tasks:**
+    - [ ] **Rolling State Persistence:** Engineer a mechanism to periodically flush the active `RollingWelford` variance limits and `InformationBarState` ledgers to a local SQLite or JSON cache.
+    - [ ] **Warm Boot Initialization:** Modify the engine startup sequence to query the local state cache, hydrating the mathematical models prior to opening the live websocket connection.
 
 ### Phase 4: Live Deployment & Execution Integration — PENDING
 
-*Waiting for completion of Phase 3.*
+*Waiting for the completion of Phase 3.*
