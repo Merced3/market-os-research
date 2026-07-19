@@ -13,6 +13,7 @@ from dataclasses import dataclass
 import importlib
 import inspect
 import logging
+from time import monotonic
 from typing import (
     Any,
     AsyncIterator,
@@ -124,6 +125,16 @@ class BaseTradeStreamer(ABC):
     ) -> None:
         self.symbol = normalize_symbol(symbol)
         self.logger = logger or logging.getLogger("market_os.data_stream")
+        self._last_network_read_time = monotonic()
+
+    @property
+    def last_network_read_time(self) -> float:
+        """Return the monotonic timestamp of the latest provider message read."""
+
+        return self._last_network_read_time
+
+    def _mark_network_read(self) -> None:
+        self._last_network_read_time = monotonic()
 
     @abstractmethod
     async def connect(self) -> None:
@@ -216,6 +227,7 @@ async def ingest_trade_stream(
         await provider.subscribe(provider.symbol)
 
         async for raw_message in provider.raw_messages():
+            provider._mark_network_read()
             if stop_event is not None and stop_event.is_set():
                 break
 

@@ -5,6 +5,7 @@ from pathlib import Path
 import sys
 from typing import Any, AsyncIterator, Mapping
 import unittest
+from unittest.mock import patch
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -121,6 +122,20 @@ class DataStreamPipelineTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(all(isinstance(tick["p"], float) for tick in batch))
         self.assertTrue(all(isinstance(tick["s"], int) for tick in batch))
         self.assertTrue(all(isinstance(tick["t"], int) for tick in batch))
+
+    async def test_ingestion_updates_network_read_pulse(self) -> None:
+        raw_payloads = _build_generic_payloads(total_ticks=2, ticks_per_message=1)
+
+        with patch(
+            "data_stream.monotonic",
+            side_effect=(10.0, 20.0, 30.0),
+        ):
+            provider = MockGenericProvider(raw_payloads)
+            self.assertEqual(provider.last_network_read_time, 10.0)
+
+            await ingest_trade_stream(provider, TickDeque())
+
+        self.assertEqual(provider.last_network_read_time, 30.0)
 
     async def test_generic_provider_fanout_preserves_all_ticks(self) -> None:
         total_ticks = 2_000

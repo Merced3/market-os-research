@@ -21,6 +21,7 @@ Usage examples:
     python tools/harness.py --mode raw --symbol SPY --provider alpaca
     python tools/harness.py --mode simulate --symbol QQQ
     python tools/harness.py --mode simulate --symbol QQQ --fuzz
+    python tools/harness.py --mode simulate --simulate-stall
     python tools/harness.py --mode stress_test --symbol QQQ --fuzz
     python tools/harness.py --mode switch --provider polygon
 
@@ -79,6 +80,7 @@ from data_stream import DataStreamError, TickDeque, ingest_trade_stream  # noqa:
 from data_processors import DynamicVolumeProcessor  # noqa: E402
 from data_transformers import RollingStatisticalTransformer  # noqa: E402
 from engine_research.matrix_builder import MatrixBuilder  # noqa: E402
+from core_shared.watchdog import SystemWatchdog  # noqa: E402
 
 
 DEFAULT_PROVIDER = DEFAULT_DATA_PROVIDER
@@ -93,6 +95,10 @@ FUZZ_NEGATIVE_SIZE_MAX = 1_000
 FUZZ_TIME_WARP_MIN_SECONDS = 5
 FUZZ_TIME_WARP_MAX_SECONDS = 60
 CLEAN_CONNECTION_INIT_WINDOW_SECONDS = 2.0
+WATCHDOG_CHECK_INTERVAL_SECONDS = 0.5
+WATCHDOG_STALE_AFTER_SECONDS = 1.0
+SIMULATED_STALL_AFTER_TICKS = 3_000
+SIMULATED_STALL_DURATION_SECONDS = 3.0
 ASYNCIO_TEARDOWN_FILES = ("asyncio/sslproto.py", "asyncio/proactor_events.py")
 
 
@@ -140,6 +146,12 @@ def build_parser() -> argparse.ArgumentParser:
         default=False,
         help="Inject independent Monte Carlo anomalies in simulation modes.",
     )
+    parser.add_argument(
+        "--simulate-stall",
+        action="store_true",
+        default=False,
+        help="Pause simulated math processing to exercise Watchdog recovery.",
+    )
     return parser
 
 
@@ -174,6 +186,8 @@ async def run_clean_mode(symbol: str, provider: str) -> None:
     ingest_task = asyncio.create_task(
         ingest_trade_stream(provider_instance, tick_queue, stop_event=stop_event)
     )
+    watchdog: Optional[SystemWatchdog] = None
+    watchdog_task: Optional[asyncio.Task[Any]] = None
 
     print(f"Connecting to {provider} clean stream for {symbol}.")
     print("Press Ctrl+C to exit cleanly.\n")
@@ -182,12 +196,20 @@ async def run_clean_mode(symbol: str, provider: str) -> None:
         if not await _check_clean_connection_state(ingest_task):
             return
 
+        processor = _build_information_processor()
+        watchdog = _build_pipeline_watchdog(provider_instance, processor)
+        watchdog_task = asyncio.create_task(
+            watchdog.start(check_interval=WATCHDOG_CHECK_INTERVAL_SECONDS),
+            name="clean-pipeline-watchdog",
+        )
         await _display_queue(
             tick_queue=tick_queue,
             source_label=f"{provider}:{symbol}",
             producer_task=ingest_task,
+            processor=processor,
         )
     finally:
+        await _stop_pipeline_watchdog(watchdog, watchdog_task)
         stop_event.set()
         tick_queue.close()
         await _cancel_tasks((ingest_task,))
@@ -198,18 +220,27 @@ async def run_simulate_mode(
     symbol: str,
     provider: str,
     fuzz: bool = False,
+    simulate_stall: bool = False,
 ) -> None:
     del provider
 
     tick_queue = TickDeque()
     _attach_single_tick_append(tick_queue)
     stop_event = asyncio.Event()
+    feed_pulse = _SimulationFeedPulse()
+    processor = _build_information_processor()
+    watchdog = _build_pipeline_watchdog(feed_pulse, processor)
+    watchdog_task = asyncio.create_task(
+        watchdog.start(check_interval=WATCHDOG_CHECK_INTERVAL_SECONDS),
+        name="simulation-pipeline-watchdog",
+    )
     simulator_task = asyncio.create_task(
         _inject_simulated_ticks(
             tick_queue=tick_queue,
             stop_event=stop_event,
             symbol=symbol,
             fuzz=fuzz,
+            feed_pulse=feed_pulse,
         )
     )
 
@@ -224,8 +255,11 @@ async def run_simulate_mode(
             tick_queue=tick_queue,
             source_label="simulate",
             producer_task=simulator_task,
+            processor=processor,
+            simulate_stall=simulate_stall,
         )
     finally:
+        await _stop_pipeline_watchdog(watchdog, watchdog_task)
         stop_event.set()
         tick_queue.close()
         await _cancel_tasks((simulator_task,))
@@ -292,9 +326,13 @@ async def _display_queue(
     tick_queue: TickDeque,
     source_label: str,
     producer_task: Optional[asyncio.Task[Any]] = None,
+    processor: Optional[DynamicVolumeProcessor] = None,
+    simulate_stall: bool = False,
 ) -> None:
     total_ticks_seen = 0
     last_tick_timestamp = 0
+    processor_ticks_seen = 0
+    stall_injected = False
 
     while True:
         if producer_task is not None and producer_task.done() and len(tick_queue) == 0:
@@ -302,8 +340,9 @@ async def _display_queue(
             break
 
         try:
-            batch = await asyncio.wait_for(
-                tick_queue.pop_batch(max_items=256),
+            batch = await _pop_batch_with_timeout(
+                tick_queue,
+                max_items=256,
                 timeout=0.25,
             )
         except asyncio.TimeoutError:
@@ -315,6 +354,18 @@ async def _display_queue(
             continue
 
         total_ticks_seen += len(batch)
+        if processor is not None:
+            for tick in batch:
+                await processor.process_tick(tick)
+                processor_ticks_seen += 1
+                if (
+                    simulate_stall
+                    and not stall_injected
+                    and processor_ticks_seen >= SIMULATED_STALL_AFTER_TICKS
+                ):
+                    stall_injected = True
+                    await asyncio.sleep(SIMULATED_STALL_DURATION_SECONDS)
+
         latest_tick = batch[-1]
         last_tick_timestamp = int(latest_tick["t"])
         output_line = (
@@ -327,6 +378,24 @@ async def _display_queue(
         )
         sys.stdout.write(f"\r{output_line}")
         sys.stdout.flush()
+
+
+async def _pop_batch_with_timeout(
+    tick_queue: TickDeque,
+    max_items: int,
+    timeout: float,
+) -> list[dict[str, Any]]:
+    pop_task = asyncio.create_task(tick_queue.pop_batch(max_items=max_items))
+    try:
+        completed, _ = await asyncio.wait((pop_task,), timeout=timeout)
+        if not completed:
+            raise asyncio.TimeoutError
+        return pop_task.result()
+    finally:
+        if not pop_task.done():
+            pop_task.cancel()
+        with suppress(asyncio.CancelledError):
+            await pop_task
 
 
 async def _check_clean_connection_state(
@@ -358,6 +427,7 @@ async def _inject_simulated_ticks(
     stop_event: asyncio.Event,
     symbol: str,
     fuzz: bool = False,
+    feed_pulse: Optional["_SimulationFeedPulse"] = None,
 ) -> None:
     del symbol
 
@@ -368,6 +438,8 @@ async def _inject_simulated_ticks(
         ):
             if tick_queue.closed:
                 break
+            if feed_pulse is not None:
+                feed_pulse.mark_network_read()
             tick_queue.append(tick)
             await asyncio.sleep(
                 random.uniform(
@@ -442,6 +514,78 @@ def _attach_single_tick_append(tick_queue: TickDeque) -> None:
     setattr(tick_queue, "append", append)
 
 
+class _SimulationFeedPulse:
+    """Expose synthetic feed activity through the live-provider pulse contract."""
+
+    def __init__(self) -> None:
+        self._last_network_read_time = time.monotonic()
+
+    @property
+    def last_network_read_time(self) -> float:
+        return self._last_network_read_time
+
+    def mark_network_read(self) -> None:
+        self._last_network_read_time = time.monotonic()
+
+
+def _build_information_processor() -> DynamicVolumeProcessor:
+    matrix_builder = MatrixBuilder(sink=_discard_matrix_row)
+    transformer = RollingStatisticalTransformer(
+        sink=matrix_builder.process_packet,
+        lookback_scales=[2],
+    )
+    return DynamicVolumeProcessor(
+        sink=transformer.process_bar,
+        lookback_window=1,
+        initial_volume_floor=10.0,
+    )
+
+
+def _discard_matrix_row(matrix_row: dict[str, Any]) -> None:
+    del matrix_row
+
+
+def _build_pipeline_watchdog(
+    provider: Any,
+    processor: DynamicVolumeProcessor,
+) -> SystemWatchdog:
+    return SystemWatchdog(
+        {
+            "network_feed": lambda: _pulse_health(
+                provider.last_network_read_time,
+                WATCHDOG_STALE_AFTER_SECONDS,
+            ),
+            "math_engine": lambda: _pulse_health(
+                processor.last_processed_time,
+                WATCHDOG_STALE_AFTER_SECONDS,
+            ),
+        }
+    )
+
+
+def _pulse_health(
+    last_pulse_time: float,
+    stale_after_seconds: float,
+) -> tuple[bool, str]:
+    pulse_age = max(0.0, time.monotonic() - float(last_pulse_time))
+    is_healthy = pulse_age <= stale_after_seconds
+    return is_healthy, f"stale for {pulse_age:.3f}s"
+
+
+async def _stop_pipeline_watchdog(
+    watchdog: Optional[SystemWatchdog],
+    watchdog_task: Optional[asyncio.Task[Any]],
+) -> None:
+    if watchdog is None or watchdog_task is None:
+        return
+
+    watchdog.stop()
+    if not watchdog_task.done():
+        watchdog_task.cancel()
+    with suppress(asyncio.CancelledError):
+        await watchdog_task
+
+
 async def _cancel_tasks(tasks: Iterable[asyncio.Task[Any]]) -> None:
     active_tasks = [task for task in tasks if not task.done()]
     for task in active_tasks:
@@ -499,7 +643,12 @@ async def async_main(argv: Optional[list[str]] = None) -> None:
     _apply_cli_environment(symbol=symbol, provider=provider)
 
     if args.mode == "simulate":
-        await run_simulate_mode(symbol, provider, fuzz=args.fuzz)
+        await run_simulate_mode(
+            symbol,
+            provider,
+            fuzz=args.fuzz,
+            simulate_stall=args.simulate_stall,
+        )
         return
     if args.mode == "stress_test":
         await run_stress_test_mode(symbol, fuzz=args.fuzz)

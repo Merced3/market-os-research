@@ -102,6 +102,7 @@ class DataProcessorTests(unittest.IsolatedAsyncioTestCase):
             {"p": 100.0, "s": -5, "t": 1},
             {"p": float("nan"), "s": 10, "t": 2},
         )
+        initial_processed_time = processor.last_processed_time
 
         with patch.object(data_processors.logger, "warning") as warning:
             for tick in corrupted_ticks:
@@ -111,11 +112,29 @@ class DataProcessorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(warning.call_count, 2)
         self.assertEqual(bars, [])
         self.assertEqual(processor.state.tick_count, 0)
+        self.assertEqual(processor.last_processed_time, initial_processed_time)
 
         for call, tick in zip(warning.call_args_list, corrupted_ticks):
             message = call.args[0]
             self.assertIn("Dropped invalid tick", message)
             self.assertIn(repr(tick), message)
+
+    async def test_dynamic_volume_updates_pulse_after_successful_tick(self) -> None:
+        with patch.object(
+            data_processors,
+            "monotonic",
+            side_effect=(10.0, 20.0),
+        ):
+            processor = DynamicVolumeProcessor(
+                sink=[],
+                lookback_window=1,
+                initial_volume_floor=10.0,
+            )
+            self.assertEqual(processor.last_processed_time, 10.0)
+
+            await processor.process_tick({"p": 100.0, "s": 1, "t": 1})
+
+        self.assertEqual(processor.last_processed_time, 20.0)
 
     def test_rolling_welford_keeps_only_active_window(self) -> None:
         rolling = RollingWelford(3)

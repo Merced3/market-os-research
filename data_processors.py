@@ -25,6 +25,7 @@ from collections import deque
 from dataclasses import dataclass, field
 import inspect
 from math import isfinite, log2
+from time import monotonic
 from typing import Any, Awaitable, Callable, Dict, List, Mapping, Optional, Sequence, Union
 
 from core_shared.system_logger import get_system_logger
@@ -304,6 +305,7 @@ class DynamicVolumeProcessor:
         self.state = InformationBarState(self.SOURCE_PROCESSOR)
         self.rolling_volume = RollingWelford(lookback_window)
         self.dropped_ticks_count = 0
+        self._last_processed_time = monotonic()
 
     async def process_tick(self, tick: Tick) -> None:
         """Process one standardized tick and emit a bar when volume completes."""
@@ -315,12 +317,19 @@ class DynamicVolumeProcessor:
                 completed_bar = self.state.emit_bar()
                 self.rolling_volume.update(float(completed_bar["volume"]))
                 await self._emit(completed_bar)
+            self._last_processed_time = monotonic()
         except Exception as exc:
             self.dropped_ticks_count += 1
             logger.warning(
                 f"Dropped invalid tick: {exc}; raw_tick={tick!r}"
             )
             return
+
+    @property
+    def last_processed_time(self) -> float:
+        """Return the monotonic timestamp of the last successfully processed tick."""
+
+        return self._last_processed_time
 
     @property
     def _completion_threshold(self) -> float:

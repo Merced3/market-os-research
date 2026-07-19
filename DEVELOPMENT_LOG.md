@@ -95,10 +95,11 @@ To defend against architectural drift and provide clear context for future codeb
     - [x] **Fault-Tolerant Ingestion:** Refactored `process_tick` in `DynamicVolumeProcessor` to act as an asynchronous shock-absorber for malformed payloads.
     - [x] **Centralized Dead-Letter Telemetry:** Engineered `core_shared/system_logger.py` to decouple anomaly auditing, capturing raw payload failures in `telemetry.log` without degrading terminal render speeds.
 
-- [ ] **Milestone: Temporal Stagnation & Feed Health**
+- [x] **Milestone: Temporal Stagnation & Feed Health**
   - **The Thesis:** *Because Information-Space (Volume Bars) is completely decoupled from chronological time, the engine possesses no intrinsic temporal awareness. If the raw websocket feed silently stalls or drops, the pipeline will infinitely await the next tick without raising an error. The system requires an external, time-aware supervisor to guarantee its market view remains synchronized with the live exchange.*
   - **Tasks:**
-    - [ ] **Watchdog Ingestion Monitor:** Implement an asynchronous heartbeat loop that continuously evaluates `last_tick_timestamp` against the system clock, raising a critical alert if data staleness exceeds the maximum acceptable latency threshold (e.g., 500ms).
+    - [x] **Watchdog Ingestion Monitor:** Implement an asynchronous heartbeat loop that continuously evaluates `last_tick_timestamp` against the system clock, raising a critical alert if data staleness exceeds the maximum acceptable latency threshold (e.g., 500ms).
+    - **Note:** Through thorough unit testing with the harness test script, we found out that the AI CodeX sometimes makes simplistic Unit tests, and we need to make sure the other unit tests are testing a black box rather than a *"cardboard"* cutout of *"reality"*. Please make sure of this later on, but to not kill momentum, we move on.
 
 - [ ] **Milestone: State-Space Memory & Resource Lifecycle**
   - **The Thesis:** *Continuous ingestion pipelines theoretically run for months without termination. If state-tracking objects (matrices, tick buffers) utilize unbounded dynamic arrays (e.g., Python `list`), the memory allocation will scale linearly until the operating system executes a fatal Out-Of-Memory (OOM) termination. System stability requires a strictly bounded, deterministic memory footprint.*
