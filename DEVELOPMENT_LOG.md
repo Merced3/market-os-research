@@ -71,7 +71,7 @@ To defend against architectural drift and provide clear context for future codeb
   - **Action:** Engineer `database_adapter.py` using SQLite/PostgreSQL to permanently store out-of-sample Alpha Manifests, including their serial numbers, asset tags, and expiry dates.
 - [x] **Sprint C:** The Monte Carlo Stress-Tester (Fuzzing)
   - **Objective:** Prove the asynchronous pipeline is bulletproof against real-world exchange failures.
-  - **Action:** Upgrade the `simulate` mode in `live_data.py` to act as a Monte Carlo data poisoner—intentionally injecting flash-crashes, missing timestamps, and liquidity vacuums to stress-test the `DynamicVolumeProcessor`.
+  - **Action:** Upgrade the `simulate` mode in `harness.py` to act as a Monte Carlo data poisoner—intentionally injecting flash-crashes, missing timestamps, and liquidity vacuums to stress-test the `DynamicVolumeProcessor`.
 
 ---
 
@@ -86,7 +86,7 @@ To defend against architectural drift and provide clear context for future codeb
 - [x] **Milestone: The Stochastic Stress Harness**
   - **The Thesis:** *Deterministic unit tests only catch anticipated logical errors. To guarantee systemic stability, the engine requires a dynamic, high-speed execution environment capable of generating infinite edge-cases. By engineering a pluggable stress-tester that bombards ingestion modules with millions of poisoned, fuzzed ticks at maximum CPU throughput, we mathematically surface breaking points prior to live deployment.*
   - **Tasks:**
-    - [x] **Stochastic Fuzzer:** Implemented a Monte Carlo anomaly generator (`--fuzz`) to inject non-finite prices, negative volumes, and liquidity vacuums into standard tick streams.
+    - [x] **Stochastic Fuzzer:** Implemented a Monte Carlo anomaly generator (`--fuzz` in `harness.py`) to inject non-finite prices, negative volumes, and liquidity vacuums into standard tick streams.
     - [x] **High-Speed Execution Pipeline:** Engineered the `--mode stress_test` execution path to bypass terminal I/O, routing fuzzed ticks directly into the active processor chain.
 
 - [x] **Milestone: Resilience to Microstructural Noise**
