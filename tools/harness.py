@@ -15,14 +15,14 @@ contract.
 
 Usage examples:
 
-    python tools/live_data.py
-    python tools/live_data.py --mode clean --symbol QQQ
-    python tools/live_data.py --mode raw --symbol SPY --provider polygon
-    python tools/live_data.py --mode raw --symbol SPY --provider alpaca
-    python tools/live_data.py --mode simulate --symbol QQQ
-    python tools/live_data.py --mode simulate --symbol QQQ --fuzz
-    python tools/live_data.py --mode stress_test --symbol QQQ --fuzz
-    python tools/live_data.py --mode switch --provider polygon
+    python tools/harness.py
+    python tools/harness.py --mode clean --symbol QQQ
+    python tools/harness.py --mode raw --symbol SPY --provider polygon
+    python tools/harness.py --mode raw --symbol SPY --provider alpaca
+    python tools/harness.py --mode simulate --symbol QQQ
+    python tools/harness.py --mode simulate --symbol QQQ --fuzz
+    python tools/harness.py --mode stress_test --symbol QQQ --fuzz
+    python tools/harness.py --mode switch --provider polygon
 
 Modes:
 
