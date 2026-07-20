@@ -11,6 +11,14 @@ The sole objective of the Market OS Research Engine is the autonomous, 24/7 iden
 
 This engine is strictly decoupled from live execution layers. It functions purely as a systematic microstructural information filter. It ingests raw transaction data streams, isolates passing mathematical anomalies created by institutional order execution queues, converts price physics into unitless states, and uses frequent pattern mining to discover stable, cross-lookback strategic combinations.
 
+### 1.1 Core Architectural Principles
+
+To ensure continuous uptime and prevent architectural degradation, all code must adhere to the following systemic principles:
+
+* **Stateless Idempotency & Idempotent Rehydration (The Warm Boot):** The engine must be entirely agnostic to how or when it started. It does not attempt to manually "stitch" interrupted data streams together. Upon a crash or restart, it reconstructs its view of reality by "rehydrating" through a high-speed ingestion of historical data (REST API) before seamlessly attaching to the live stream (WebSocket). It relies on a single source of truth, eliminating the risk of "poisoned" or ghost data.
+* **Bounded, Deterministic Memory (Resource Lifecycle):** The engine is designed for infinite continuous runtime. Unbounded data structures (e.g., infinitely growing `list` objects) are strictly prohibited. All historical state tracking (Matrices, Rolling Windows) must utilize O(1) accumulators or strict Ring Buffers (`collections.deque` with a `maxlen`) to guarantee a flat, deterministic RAM footprint that will never trigger an Out-Of-Memory (OOM) termination.
+* **Domain-Driven Isolation:** Mathematical logic (Information-Space aggregators), network ingestion (WebSockets), and downstream analysis (Pattern Mining) are strictly decoupled. Processors do not know about network sockets; Watchdogs do not know about trading math.
+
 ## 2. Evolution of the Architectural Paradigm & Core Assumptions
 
 To preserve the systematic "Why" and defend against architectural drift, the engineering history and mutations of the system's foundational assumptions are strictly cataloged below.
