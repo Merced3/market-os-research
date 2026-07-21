@@ -271,8 +271,7 @@ async def run_stress_test_mode(symbol: str, fuzz: bool) -> None:
 
     del symbol
 
-    matrix_rows: list[dict[str, Any]] = []
-    matrix_builder = MatrixBuilder(sink=matrix_rows)
+    matrix_builder = MatrixBuilder(max_rows=10_000)
     transformer = RollingStatisticalTransformer(
         sink=matrix_builder.process_packet,
         lookback_scales=[2],
@@ -292,7 +291,7 @@ async def run_stress_test_mode(symbol: str, fuzz: bool) -> None:
             if count % 1_000 == 0:
                 print(
                     f"Processed {count} fuzzed ticks... "
-                    f"Matrix rows: {len(matrix_rows)}",
+                    f"Matrix rows: {len(matrix_builder)}",
                     end="\r",
                 )
     finally:
@@ -529,7 +528,7 @@ class _SimulationFeedPulse:
 
 
 def _build_information_processor() -> DynamicVolumeProcessor:
-    matrix_builder = MatrixBuilder(sink=_discard_matrix_row)
+    matrix_builder = MatrixBuilder(max_rows=10_000)
     transformer = RollingStatisticalTransformer(
         sink=matrix_builder.process_packet,
         lookback_scales=[2],
@@ -539,10 +538,6 @@ def _build_information_processor() -> DynamicVolumeProcessor:
         lookback_window=1,
         initial_volume_floor=10.0,
     )
-
-
-def _discard_matrix_row(matrix_row: dict[str, Any]) -> None:
-    del matrix_row
 
 
 def _build_pipeline_watchdog(

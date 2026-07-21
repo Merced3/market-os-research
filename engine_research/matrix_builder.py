@@ -7,20 +7,29 @@ about assets, vendors, timeframes, pandas dataframes, or technical indicators.
 
 from __future__ import annotations
 
+from collections import deque
+from collections.abc import Iterator, Sequence as SequenceCollection
 from dataclasses import dataclass
 import inspect
 from math import isfinite
-from typing import Any, Awaitable, Callable, Dict, List, Mapping, Optional, Sequence, Union
+from typing import (
+    Any,
+    Awaitable,
+    Callable,
+    Dict,
+    List,
+    Mapping,
+    Optional,
+    Union,
+    overload,
+)
 
 from core_shared.config import Z_SCORE_BUCKETS as CONFIG_Z_SCORE_BUCKETS
 from data_stream import DataStreamError
 
 
 BinaryMatrixRow = Dict[str, Any]
-MatrixSink = Union[
-    List[BinaryMatrixRow],
-    Callable[[BinaryMatrixRow], Union[Awaitable[None], None]],
-]
+MatrixSink = Callable[[BinaryMatrixRow], Union[Awaitable[None], None]]
 
 # WARNING: If downstream architectural changes require passing new non-numeric 
 # string tags (e.g., 'market_regime', 'session_name') from the transformer, 
@@ -83,15 +92,60 @@ Z_SCORE_BUCKETS = tuple(
 )
 
 
-class MatrixBuilder:
-    """Convert streaming Z-score packets into flat binary matrix rows."""
+class MatrixBuilder(SequenceCollection[BinaryMatrixRow]):
+    """Convert Z-score packets into a fixed-capacity binary row sequence."""
 
-    def __init__(self, sink: MatrixSink) -> None:
-        if not isinstance(sink, list) and not callable(sink):
-            raise DataStreamError("sink must be a list or callable row consumer.")
+    def __init__(
+        self,
+        sink: Optional[MatrixSink] = None,
+        max_rows: int = 10_000,
+    ) -> None:
+        if sink is not None and not callable(sink):
+            raise DataStreamError("sink must be a callable row consumer or None.")
+        if (
+            not isinstance(max_rows, int)
+            or isinstance(max_rows, bool)
+            or max_rows <= 0
+        ):
+            raise MatrixBuilderInputError("max_rows must be a positive integer.")
 
         self.sink = sink
+        self.max_rows = max_rows
+        self._rows: deque[BinaryMatrixRow] = deque(maxlen=max_rows)
         self.buckets = Z_SCORE_BUCKETS
+
+    def __len__(self) -> int:
+        """Return the number of retained rows, bounded by ``max_rows``."""
+
+        return len(self._rows)
+
+    def __iter__(self) -> Iterator[BinaryMatrixRow]:
+        """Iterate over stable row copies from oldest to newest."""
+
+        return (dict(row) for row in self._rows)
+
+    @overload
+    def __getitem__(self, index: int) -> BinaryMatrixRow:
+        ...
+
+    @overload
+    def __getitem__(self, index: slice) -> List[BinaryMatrixRow]:
+        ...
+
+    def __getitem__(
+        self,
+        index: Union[int, slice],
+    ) -> Union[BinaryMatrixRow, List[BinaryMatrixRow]]:
+        """Return one row copy or a list snapshot for a bounded slice."""
+
+        if isinstance(index, slice):
+            return [dict(row) for row in list(self._rows)[index]]
+        return dict(self._rows[index])
+
+    def snapshot(self) -> List[BinaryMatrixRow]:
+        """Materialize the retained bounded window for batch research APIs."""
+
+        return list(self)
 
     async def process_packet(self, packet: dict) -> None:
         """Discretize one unitless Z-score packet and dispatch a binary row."""
@@ -112,6 +166,7 @@ class MatrixBuilder:
             for bucket in self.buckets:
                 row[f"{key}_{bucket.name}"] = 1 if bucket.contains(z_value) else 0
 
+        self._rows.append(dict(row))
         await self._emit(row)
 
     @staticmethod
@@ -136,11 +191,10 @@ class MatrixBuilder:
             ) from exc
 
     async def _emit(self, row: BinaryMatrixRow) -> None:
-        if isinstance(self.sink, list):
-            self.sink.append(row)
+        if self.sink is None:
             return
 
-        result = self.sink(row)
+        result = self.sink(dict(row))
         if inspect.isawaitable(result):
             await result
 

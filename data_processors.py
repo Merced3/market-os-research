@@ -210,7 +210,7 @@ class RollingWelford:
             raise ValueError("N must be a positive integer.")
 
         self.N = N
-        self._values: deque[float] = deque()
+        self._values: deque[float] = deque(maxlen=N)
         self._mean = 0.0
         self.M = 0.0
 

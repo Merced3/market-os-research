@@ -101,11 +101,11 @@ To defend against architectural drift and provide clear context for future codeb
     - [x] **Watchdog Ingestion Monitor:** Implement an asynchronous heartbeat loop that continuously evaluates `last_tick_timestamp` against the system clock, raising a critical alert if data staleness exceeds the maximum acceptable latency threshold (e.g., 500ms).
     - **Note:** Through thorough unit testing with the harness test script, we found weak unit tests hence the creation of `tests\TESTING_STANDARDS.md` for dev's and AI's to adhere too.
 
-- [ ] **Milestone: State-Space Memory & Resource Lifecycle**
-  - **The Thesis:** *Continuous ingestion pipelines theoretically run for months without termination. If state-tracking objects (matrices, tick buffers) utilize unbounded dynamic arrays (e.g., Python `list`), the memory allocation will scale linearly until the operating system executes a fatal Out-Of-Memory (OOM) termination. System stability requires a strictly bounded, deterministic memory footprint.*
+- [x] **Milestone: State-Space Memory & Resource Lifecycle**
+  - **The Thesis:** *Continuous ingestion pipelines theoretically run indefinitely without termination. If state-tracking objects (matrices, tick buffers) utilize unbounded dynamic arrays (e.g., Python `list`), the memory allocation will scale linearly until the operating system executes a fatal Out-Of-Memory (OOM) termination. System stability requires a strictly bounded, deterministic memory footprint.*
   - **Tasks:**
-    - [ ] **Ring Buffer Matrix Restructuring:** Refactor the core `MatrixBuilder` sink from an infinite `list` to a `collections.deque` with a strict `maxlen`, automatically flushing expired volume-bar states from RAM.
-    - [ ] **Object Lifecycle Audit:** Verify that all `RollingWelford` instances appropriately release stale references and maintain horizontal heap allocation during extended stress-test simulations.
+    - [x] **Ring Buffer Matrix Restructuring:** Refactor the core `MatrixBuilder` sink from an infinite `list` to a `collections.deque` with a strict `maxlen`, automatically flushing expired volume-bar states from RAM.
+    - [x] **Object Lifecycle Audit:** Verify that all `RollingWelford` instances appropriately release stale references and maintain horizontal heap allocation during extended stress-test simulations.
 
 - [ ] **Milestone: State Recovery & The Warm Boot**
   - **The Thesis:** *The engine calculates unitless states using a trailing sample of historical bars (e.g., a 100-bar lookback for Z-scores). If the active server process crashes or restarts, this rolling short-term memory is destroyed. Upon restart, the engine would be mathematically "blind," forced to sit idle for hours until 100 new volume bars are generated to repopulate the rolling statistics. The system must persist its calculation state to disk to allow for instantaneous resumption of logic.*

@@ -139,11 +139,11 @@ class DataProcessorTests(unittest.IsolatedAsyncioTestCase):
     def test_rolling_welford_keeps_only_active_window(self) -> None:
         rolling = RollingWelford(3)
 
-        for value in (1.0, 2.0, 3.0, 4.0):
-            rolling.update(value)
+        for value in range(1, 10_001):
+            rolling.update(float(value))
 
         self.assertEqual(rolling.count, 3)
-        self.assertAlmostEqual(rolling.mean, 3.0)
+        self.assertAlmostEqual(rolling.mean, 9_999.0)
         self.assertAlmostEqual(rolling.variance, 2.0 / 3.0)
         self.assertAlmostEqual(rolling.std_dev, (2.0 / 3.0) ** 0.5)
 

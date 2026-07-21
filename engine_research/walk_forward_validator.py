@@ -124,8 +124,8 @@ class WalkForwardSplit:
 
 
 def split_walk_forward(
-    bars: List[dict],
-    matrix_rows: List[dict],
+    bars: Sequence[Mapping[str, object]],
+    matrix_rows: Sequence[Mapping[str, object]],
     train_ratio: float = 0.70,
 ) -> WalkForwardSplit:
     """Split synchronized Information-Space rows without using dates."""
@@ -151,8 +151,8 @@ def split_walk_forward(
 
 
 def train_alpha_manifest(
-    train_bars: List[dict],
-    train_matrix_rows: List[dict],
+    train_bars: Sequence[Mapping[str, object]],
+    train_matrix_rows: Sequence[Mapping[str, object]],
     min_support: int,
     outcome_calculator: ForwardOutcomeCalculator,
 ) -> pd.DataFrame:
@@ -165,8 +165,8 @@ def train_alpha_manifest(
 
 
 def evaluate_forward_performance(
-    test_bars: List[dict],
-    test_matrix_rows: List[dict],
+    test_bars: Sequence[Mapping[str, object]],
+    test_matrix_rows: Sequence[Mapping[str, object]],
     alpha_manifest: pd.DataFrame,
     outcome_calculator: ForwardOutcomeCalculator,
 ) -> pd.DataFrame:
@@ -282,11 +282,18 @@ def evaluate_adaptive_gate(forward_returns: np.ndarray, net_edge: float) -> bool
 
 
 def _validate_synchronized_records(
-    bars: List[dict],
-    matrix_rows: List[dict],
+    bars: Sequence[Mapping[str, object]],
+    matrix_rows: Sequence[Mapping[str, object]],
 ) -> None:
-    if not isinstance(bars, list) or not isinstance(matrix_rows, list):
-        raise WalkForwardValidationError("bars and matrix_rows must be lists.")
+    if (
+        isinstance(bars, (str, bytes))
+        or not isinstance(bars, Sequence)
+        or isinstance(matrix_rows, (str, bytes))
+        or not isinstance(matrix_rows, Sequence)
+    ):
+        raise WalkForwardValidationError(
+            "bars and matrix_rows must be sequences."
+        )
     if not bars or not matrix_rows:
         raise WalkForwardValidationError("bars and matrix_rows must not be empty.")
     if len(bars) != len(matrix_rows):
@@ -307,8 +314,10 @@ def _validate_synchronized_records(
             )
 
 
-def _prepare_bars_frame(bars: List[dict]) -> pd.DataFrame:
-    frame = pd.DataFrame.from_records(bars)
+def _prepare_bars_frame(
+    bars: Sequence[Mapping[str, object]],
+) -> pd.DataFrame:
+    frame = pd.DataFrame.from_records([dict(bar) for bar in bars])
     if "bar_id" not in frame or "close" not in frame:
         raise WalkForwardValidationError("bars must include bar_id and close.")
 
@@ -323,8 +332,10 @@ def _prepare_bars_frame(bars: List[dict]) -> pd.DataFrame:
     return frame.set_index("bar_id", drop=False)
 
 
-def _prepare_matrix_frame(matrix_rows: List[dict]) -> pd.DataFrame:
-    frame = pd.DataFrame.from_records(matrix_rows)
+def _prepare_matrix_frame(
+    matrix_rows: Sequence[Mapping[str, object]],
+) -> pd.DataFrame:
+    frame = pd.DataFrame.from_records([dict(row) for row in matrix_rows])
     if "bar_id" not in frame:
         raise WalkForwardValidationError("matrix_rows must include bar_id.")
 

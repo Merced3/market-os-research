@@ -18,8 +18,7 @@ from engine_research.matrix_builder import (  # noqa: E402
 
 class MatrixBuilderTests(unittest.IsolatedAsyncioTestCase):
     async def test_process_packet_maps_all_whitepaper_bucket_edges(self) -> None:
-        rows: list[dict] = []
-        builder = MatrixBuilder(sink=rows)
+        builder = MatrixBuilder(max_rows=10)
 
         await builder.process_packet(
             {
@@ -34,8 +33,8 @@ class MatrixBuilderTests(unittest.IsolatedAsyncioTestCase):
             }
         )
 
-        self.assertEqual(len(rows), 1)
-        row = rows[0]
+        self.assertEqual(len(builder), 1)
+        row = builder[0]
         self.assertEqual(row["bar_id"], 7)
         self.assertEqual(row["source_processor"], "dynamic_volume")
 
@@ -52,8 +51,7 @@ class MatrixBuilderTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(row["Z_outlier_v20_gt_2"], 0)
 
     async def test_non_finite_z_score_activates_no_bucket(self) -> None:
-        rows: list[dict] = []
-        builder = MatrixBuilder(sink=rows)
+        builder = MatrixBuilder(max_rows=10)
 
         await builder.process_packet(
             {
@@ -65,7 +63,7 @@ class MatrixBuilderTests(unittest.IsolatedAsyncioTestCase):
 
         feature_values = [
             value
-            for key, value in rows[0].items()
+            for key, value in builder[0].items()
             if key not in {"bar_id", "source_processor"}
         ]
         self.assertEqual(feature_values, [0, 0, 0, 0, 0, 0])
@@ -89,7 +87,7 @@ class MatrixBuilderTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(received[0]["Z_ticks_v50_baseline"], 1)
 
     async def test_rejects_unknown_non_metadata_keys(self) -> None:
-        builder = MatrixBuilder(sink=[])
+        builder = MatrixBuilder()
 
         with self.assertRaises(MatrixBuilderInputError):
             await builder.process_packet(
@@ -99,6 +97,35 @@ class MatrixBuilderTests(unittest.IsolatedAsyncioTestCase):
                     "price": 100.0,
                 }
             )
+
+    async def test_retains_only_max_rows_and_supports_batch_reads(self) -> None:
+        builder = MatrixBuilder(max_rows=3)
+
+        for bar_id in range(5):
+            await builder.process_packet(
+                {
+                    "bar_id": bar_id,
+                    "source_processor": "dynamic_volume",
+                    "Z_price_v20": 0.0,
+                }
+            )
+
+        self.assertEqual(len(builder), 3)
+        self.assertEqual([row["bar_id"] for row in builder], [2, 3, 4])
+        self.assertEqual(
+            [row["bar_id"] for row in builder[1:]],
+            [3, 4],
+        )
+        self.assertEqual(
+            [row["bar_id"] for row in builder.snapshot()],
+            [2, 3, 4],
+        )
+
+    def test_rejects_invalid_max_rows(self) -> None:
+        for invalid_max_rows in (0, -1, True, 1.5):
+            with self.subTest(max_rows=invalid_max_rows):
+                with self.assertRaises(MatrixBuilderInputError):
+                    MatrixBuilder(max_rows=invalid_max_rows)
 
     def test_expected_binary_feature_count_uses_six_bucket_schema(self) -> None:
         self.assertEqual(expected_binary_feature_count(3), 18)

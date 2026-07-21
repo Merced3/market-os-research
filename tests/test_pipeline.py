@@ -22,8 +22,7 @@ from engine_research.walk_forward_validator import (  # noqa: E402
 
 class InformationSpacePipelineTests(unittest.IsolatedAsyncioTestCase):
     async def test_streaming_processor_transformer_matrix_path(self) -> None:
-        binary_rows: list[dict] = []
-        matrix_builder = MatrixBuilder(sink=binary_rows)
+        matrix_builder = MatrixBuilder(max_rows=10)
         transformer = RollingStatisticalTransformer(
             sink=matrix_builder.process_packet,
             lookback_scales=[2],
@@ -38,18 +37,18 @@ class InformationSpacePipelineTests(unittest.IsolatedAsyncioTestCase):
         await processor.process_tick({"p": 101.0, "s": 10, "t": 2})
         await processor.process_tick({"p": 103.0, "s": 10, "t": 3})
 
-        self.assertEqual(len(binary_rows), 3)
-        self.assertEqual(binary_rows[0]["bar_id"], 0)
-        self.assertEqual(binary_rows[0]["source_processor"], "dynamic_volume")
-        self.assertEqual(binary_rows[0]["Z_price_v2_baseline"], 1)
-        self.assertEqual(binary_rows[0]["Z_delta_v2_baseline"], 1)
-        self.assertEqual(binary_rows[0]["Z_ticks_v2_baseline"], 1)
-        self.assertEqual(binary_rows[0]["Z_price_v2_gt_1"], 0)
+        self.assertEqual(len(matrix_builder), 3)
+        first_row = matrix_builder[0]
+        self.assertEqual(first_row["bar_id"], 0)
+        self.assertEqual(first_row["source_processor"], "dynamic_volume")
+        self.assertEqual(first_row["Z_price_v2_baseline"], 1)
+        self.assertEqual(first_row["Z_delta_v2_baseline"], 1)
+        self.assertEqual(first_row["Z_ticks_v2_baseline"], 1)
+        self.assertEqual(first_row["Z_price_v2_gt_1"], 0)
 
     async def test_full_system_end_to_end(self) -> None:
         bars: list[dict] = []
-        binary_rows: list[dict] = []
-        matrix_builder = MatrixBuilder(sink=binary_rows)
+        matrix_builder = MatrixBuilder(max_rows=50)
         transformer = RollingStatisticalTransformer(
             sink=matrix_builder.process_packet,
             lookback_scales=[2],
@@ -75,9 +74,9 @@ class InformationSpacePipelineTests(unittest.IsolatedAsyncioTestCase):
             )
 
         self.assertEqual(len(bars), 50)
-        self.assertEqual(len(binary_rows), 50)
+        self.assertEqual(len(matrix_builder), 50)
 
-        split = split_walk_forward(bars, binary_rows, train_ratio=0.70)
+        split = split_walk_forward(bars, matrix_builder, train_ratio=0.70)
         outcome_calculator = FixedHorizonCalculator(forward_window=1)
         alpha_manifest = train_alpha_manifest(
             train_bars=split.train_bars,

@@ -13,7 +13,7 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass
 import itertools
 from numbers import Real
-from typing import Iterable, List, Mapping, Sequence, Tuple
+from typing import Mapping, Sequence, Tuple
 
 import numpy as np
 import pandas as pd
@@ -157,8 +157,8 @@ class FrequentPatternMiner:
 
     def mine_patterns(
         self,
-        bars: List[dict],
-        matrix_rows: List[dict],
+        bars: Sequence[Mapping[str, object]],
+        matrix_rows: Sequence[Mapping[str, object]],
     ) -> pd.DataFrame:
         """Return a leaderboard ranked by average forward Information-Space edge."""
         bars_df = _prepare_bars_frame(bars)
@@ -233,8 +233,8 @@ def build_serial_number(features: Sequence[str]) -> str:
 
 
 def mine_patterns(
-    bars: List[dict],
-    matrix_rows: List[dict],
+    bars: Sequence[Mapping[str, object]],
+    matrix_rows: Sequence[Mapping[str, object]],
     min_support: int,
     outcome_calculator: ForwardOutcomeCalculator,
 ) -> pd.DataFrame:
@@ -246,7 +246,9 @@ def mine_patterns(
     ).mine_patterns(bars, matrix_rows)
 
 
-def _prepare_bars_frame(bars: List[dict]) -> pd.DataFrame:
+def _prepare_bars_frame(
+    bars: Sequence[Mapping[str, object]],
+) -> pd.DataFrame:
     bars_df = _records_to_frame(bars, "bars")
     required = {"bar_id", "close"}
     missing = required.difference(bars_df.columns)
@@ -266,7 +268,9 @@ def _prepare_bars_frame(bars: List[dict]) -> pd.DataFrame:
     return bars_df.sort_values("bar_id").set_index("bar_id", drop=False)
 
 
-def _prepare_matrix_frame(matrix_rows: List[dict]) -> pd.DataFrame:
+def _prepare_matrix_frame(
+    matrix_rows: Sequence[Mapping[str, object]],
+) -> pd.DataFrame:
     matrix_df = _records_to_frame(matrix_rows, "matrix_rows")
     if "bar_id" not in matrix_df.columns:
         raise PatternMinerInputError("matrix_rows are missing required key: bar_id")
@@ -301,15 +305,20 @@ def _binary_feature_columns(matrix_df: pd.DataFrame) -> Tuple[str, ...]:
     )
 
 
-def _records_to_frame(records: List[dict], name: str) -> pd.DataFrame:
-    if not isinstance(records, list):
-        raise PatternMinerInputError(f"{name} must be a list of dictionaries.")
+def _records_to_frame(
+    records: Sequence[Mapping[str, object]],
+    name: str,
+) -> pd.DataFrame:
+    if isinstance(records, (str, bytes)) or not isinstance(records, Sequence):
+        raise PatternMinerInputError(
+            f"{name} must be a sequence of dictionaries."
+        )
     if not records:
         raise PatternMinerInputError(f"{name} must not be empty.")
     if not all(isinstance(record, Mapping) for record in records):
         raise PatternMinerInputError(f"{name} must contain only dictionaries.")
 
-    return pd.DataFrame.from_records(records)
+    return pd.DataFrame.from_records([dict(record) for record in records])
 
 
 def _coerce_bar_id(values: pd.Series, source_name: str) -> pd.Series:
