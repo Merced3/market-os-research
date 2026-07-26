@@ -24,6 +24,7 @@ from typing import (
     List,
     Mapping,
     Optional,
+    Protocol,
     Sequence,
     Union,
 )
@@ -33,11 +34,52 @@ STANDARD_TICK_KEYS = frozenset(("p", "s", "t"))
 
 Tick = Mapping[str, Any]
 TickBatch = Sequence[Tick]
-Processor = Callable[[TickBatch], Union[Awaitable[Any], Any]]
+BatchProcessor = Callable[[TickBatch], Union[Awaitable[Any], Any]]
+
+
+class Processor(Protocol):
+    """Lifecycle contract shared by stateful mathematical pipeline stages."""
+
+    @property
+    def is_ready(self) -> bool:
+        """Return whether every rolling dependency owned by this stage is full."""
+
+        ...
+
+
+class TickProcessor(Processor, Protocol):
+    """Readiness-aware processor capable of consuming standardized ticks."""
+
+    @property
+    def last_processed_time(self) -> float:
+        """Return the monotonic timestamp of the latest successful tick."""
+
+        ...
+
+    async def process_tick(self, tick: Tick) -> None:
+        """Consume one standardized trade tick."""
+
+        ...
 
 
 class DataStreamError(RuntimeError):
     """Raised when the provider-agnostic ingestion layer cannot proceed."""
+
+
+class HistoricalDataClient(ABC):
+    """Provider-neutral contract for backward tick-level rehydration."""
+
+    @abstractmethod
+    async def fetch_historical_ticks(
+        self,
+        symbol: str,
+        target_count: int,
+        end_timestamp_ms: int,
+    ) -> AsyncIterator[Mapping[str, Any]]:
+        """Yield standardized trades backward from a temporal anchor."""
+
+        if False:
+            yield {}
 
 
 @dataclass
@@ -53,6 +95,7 @@ class StreamStats:
     processed_ticks: int = 0
     max_queue_depth: int = 0
     dropped_ticks: int = 0
+    overlap_ticks_discarded: int = 0
 
 
 class TickDeque:
@@ -109,6 +152,36 @@ class TickDeque:
             self._has_items.set()
 
         return batch
+
+    def discard_through(self, timestamp_ms: int) -> int:
+        """Discard queued ticks at or before an inclusive overlap boundary."""
+
+        if (
+            not isinstance(timestamp_ms, int)
+            or isinstance(timestamp_ms, bool)
+            or timestamp_ms < 0
+        ):
+            raise DataStreamError(
+                "timestamp_ms must be a non-negative integer."
+            )
+
+        retained_items: Deque[dict[str, Any]] = deque(
+            (
+                tick
+                for tick in self._items
+                if int(tick["t"]) > timestamp_ms
+            ),
+            maxlen=self._items.maxlen,
+        )
+        discarded_count = len(self._items) - len(retained_items)
+        self._items = retained_items
+        self.stats.overlap_ticks_discarded += discarded_count
+
+        if self._items:
+            self._has_items.set()
+        else:
+            self._has_items.clear()
+        return discarded_count
 
     def close(self) -> None:
         self._closed = True
@@ -283,7 +356,7 @@ async def run_streamer_forever(
 
 async def process_queue_stub(
     tick_queue: TickDeque,
-    processors: Sequence[Processor],
+    processors: Sequence[BatchProcessor],
     max_batch_size: int = 1024,
 ) -> int:
     """Consume standardized ticks and fan them out to injected processors."""
@@ -311,7 +384,7 @@ async def process_queue_stub(
 
 async def run_trade_stream_pipeline(
     provider: BaseTradeStreamer,
-    processors: Sequence[Processor],
+    processors: Sequence[BatchProcessor],
     tick_queue: Optional[TickDeque] = None,
     stop_event: Optional[asyncio.Event] = None,
 ) -> StreamStats:
@@ -331,7 +404,10 @@ async def run_trade_stream_pipeline(
     return queue.stats
 
 
-async def _call_processor(processor: Processor, batch: TickBatch) -> Any:
+async def _call_processor(
+    processor: BatchProcessor,
+    batch: TickBatch,
+) -> Any:
     result = processor(batch)
     if inspect.isawaitable(result):
         return await result
@@ -355,12 +431,15 @@ async def _sleep_or_stop(
 __all__ = [
     "STANDARD_TICK_KEYS",
     "BaseTradeStreamer",
+    "BatchProcessor",
     "DataStreamError",
+    "HistoricalDataClient",
     "Processor",
     "StreamStats",
     "Tick",
     "TickBatch",
     "TickDeque",
+    "TickProcessor",
     "ingest_trade_stream",
     "load_trade_streamer",
     "normalize_symbol",

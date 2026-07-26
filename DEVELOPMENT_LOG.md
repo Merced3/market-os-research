@@ -107,11 +107,11 @@ To defend against architectural drift and provide clear context for future codeb
     - [x] **Ring Buffer Matrix Restructuring:** Refactor the core `MatrixBuilder` sink from an infinite `list` to a `collections.deque` with a strict `maxlen`, automatically flushing expired volume-bar states from RAM.
     - [x] **Object Lifecycle Audit:** Verify that all `RollingWelford` instances appropriately release stale references and maintain horizontal heap allocation during extended stress-test simulations.
 
-- [ ] **Milestone: State Recovery & The Warm Boot**
-  - **The Thesis:** *The engine calculates unitless states using a trailing sample of historical bars (e.g., a 100-bar lookback for Z-scores). If the active server process crashes or restarts, this rolling short-term memory is destroyed. Upon restart, the engine would be mathematically "blind," forced to sit idle for hours until 100 new volume bars are generated to repopulate the rolling statistics. The system must persist its calculation state to disk to allow for instantaneous resumption of logic.*
+- [x] **Milestone: Idempotent Rehydration & The Warm Boot**
+  - **The Thesis:** *The engine calculates unitless states using trailing samples (e.g., 100-bar lookback for Z-scores). If the server crashes, this rolling memory is destroyed. Persisting state to disk (SQLite/JSON) introduces severe risks of injecting stale, "poisoned" data upon restart. Instead, the system must utilize strictly Stateless Idempotency: it boots completely blank, fetches the requisite trailing historical ticks via REST API, and fast-forwards them through the mathematical pipeline to natively reconstruct its exact view of reality before opening the live stream.*
   - **Tasks:**
-    - [ ] **Rolling State Persistence:** Engineer a mechanism to periodically flush the active `RollingWelford` variance limits and `InformationBarState` ledgers to a local SQLite or JSON cache.
-    - [ ] **Warm Boot Initialization:** Modify the engine startup sequence to query the local state cache, hydrating the mathematical models prior to opening the live websocket connection.
+    - [x] **Historical REST API Adapter:** Engineer a one-shot ingestion module (e.g., in `data_providers.py`) to query the broker for the exact trailing ticks/trades required to fully saturate the `RollingWelford` and `MatrixBuilder` Ring Buffers.
+    - [x] **Idempotent Startup Sequence:** Modify the `harness.py` execution pipeline to run the historical REST payload through the `DynamicVolumeProcessor` at maximum CPU speed, seamlessly and automatically swapping to the live `asyncio` WebSocket stream the moment the historical timeline reaches the present millisecond.
 
 ### Phase 4: Live Deployment & Execution Integration — PENDING
 

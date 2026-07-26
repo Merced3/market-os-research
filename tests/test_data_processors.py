@@ -22,6 +22,7 @@ class DataProcessorTests(unittest.IsolatedAsyncioTestCase):
             lookback_window=2,
             initial_volume_floor=25.0,
         )
+        self.assertFalse(processor.is_ready)
 
         await processor.process_tick({"p": 100.0, "s": 10, "t": 1})
         await processor.process_tick({"p": 101.0, "s": 10, "t": 2})
@@ -47,6 +48,7 @@ class DataProcessorTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(processor.rolling_volume.count, 1)
         self.assertEqual(processor.rolling_volume.mean, 25.0)
+        self.assertFalse(processor.is_ready)
 
     async def test_dynamic_volume_switches_to_rolling_threshold_after_bootstrap(
         self,
@@ -63,6 +65,7 @@ class DataProcessorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(bars), 2)
         self.assertEqual(processor.rolling_volume.count, 2)
         self.assertEqual(processor.rolling_volume.mean, 15.0)
+        self.assertTrue(processor.is_ready)
 
         await processor.process_tick({"p": 102.0, "s": 1, "t": 3})
 
@@ -138,11 +141,13 @@ class DataProcessorTests(unittest.IsolatedAsyncioTestCase):
 
     def test_rolling_welford_keeps_only_active_window(self) -> None:
         rolling = RollingWelford(3)
+        self.assertFalse(rolling.is_ready)
 
         for value in range(1, 10_001):
             rolling.update(float(value))
 
         self.assertEqual(rolling.count, 3)
+        self.assertTrue(rolling.is_ready)
         self.assertAlmostEqual(rolling.mean, 9_999.0)
         self.assertAlmostEqual(rolling.variance, 2.0 / 3.0)
         self.assertAlmostEqual(rolling.std_dev, (2.0 / 3.0) ** 0.5)

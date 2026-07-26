@@ -9,18 +9,31 @@ import json
 import logging
 import os
 import threading
-from typing import Any, AsyncIterator, List, Mapping, Optional, Sequence
+from typing import (
+    Any,
+    AsyncIterator,
+    Callable,
+    List,
+    Mapping,
+    Optional,
+    Sequence,
+)
+from urllib.parse import parse_qs, quote, urlsplit
 
 from data_stream import (
     BaseTradeStreamer,
     DataStreamError,
+    HistoricalDataClient,
     normalize_symbol,
     normalize_trade_tick,
 )
 
 
 POLYGON_STOCKS_WS_URL = "wss://socket.polygon.io/stocks"
+POLYGON_REST_API_URL = "https://api.polygon.io"
 POLYGON_EVENT_PREFIX = "T"
+POLYGON_REST_MAX_PAGE_SIZE = 50_000
+POLYGON_REST_TIMEOUT_SECONDS = 30.0
 
 PROVIDER_ENV_VAR = "MARKET_OS_DATA_PROVIDER"
 TARGET_SYMBOL_ENV_VAR = "MARKET_OS_TARGET_SYMBOL"
@@ -33,6 +46,132 @@ DEFAULT_DATA_PROVIDER = "polygon"
 DEFAULT_TARGET_SYMBOL = "QQQ"
 
 _ALPACA_STOP_SENTINEL = object()
+
+
+class PolygonHistoryClient(HistoricalDataClient):
+    """Asynchronous Polygon tick-level historical trade adapter."""
+
+    def __init__(
+        self,
+        api_key: Optional[str] = None,
+        rest_api_url: Optional[str] = None,
+        environ: Optional[Mapping[str, str]] = None,
+        session_factory: Optional[Callable[[], Any]] = None,
+    ) -> None:
+        env = _resolve_environ(environ)
+        self.api_key = _resolve_required_value(
+            explicit_value=api_key,
+            environ=env,
+            env_var=POLYGON_API_KEY_ENV_VAR,
+            label="Polygon API key",
+        )
+        self.rest_api_url = (
+            _clean_value(rest_api_url) or POLYGON_REST_API_URL
+        ).rstrip("/")
+        self._session_factory = (
+            session_factory or _create_polygon_rest_session
+        )
+        if not callable(self._session_factory):
+            raise DataStreamError("session_factory must be callable.")
+
+    async def fetch_historical_ticks(
+        self,
+        symbol: str,
+        target_count: int,
+        end_timestamp_ms: int,
+    ) -> AsyncIterator[Mapping[str, Any]]:
+        """Yield exactly `target_count` Polygon trades in reverse chronology."""
+
+        normalized_symbol = normalize_symbol(symbol)
+        _validate_historical_request(target_count, end_timestamp_ms)
+
+        endpoint = (
+            f"{self.rest_api_url}/v3/trades/"
+            f"{quote(normalized_symbol, safe='')}"
+        )
+        request_params: Mapping[str, Any] = {
+            "apiKey": self.api_key,
+            "timestamp.lte": end_timestamp_ms * 1_000_000,
+            "order": "desc",
+            "sort": "timestamp",
+            "limit": min(target_count, POLYGON_REST_MAX_PAGE_SIZE),
+        }
+        yielded_count = 0
+        seen_cursors: set[str] = set()
+
+        async with self._session_factory() as session:
+            while yielded_count < target_count:
+                payload = await self._fetch_page(
+                    session=session,
+                    endpoint=endpoint,
+                    request_params=request_params,
+                )
+                for trade in _polygon_history_results(payload):
+                    if yielded_count >= target_count:
+                        break
+                    yield _normalize_polygon_historical_trade(trade)
+                    yielded_count += 1
+
+                if yielded_count >= target_count:
+                    return
+
+                cursor = _polygon_next_cursor(payload)
+                if cursor is None:
+                    break
+                if cursor in seen_cursors:
+                    raise DataStreamError(
+                        "Polygon historical pagination repeated a cursor."
+                    )
+                seen_cursors.add(cursor)
+                request_params = {
+                    "apiKey": self.api_key,
+                    "cursor": cursor,
+                }
+
+        raise DataStreamError(
+            "Polygon historical trades were exhausted after "
+            f"{yielded_count} of {target_count} requested ticks."
+        )
+
+    async def _fetch_page(
+        self,
+        session: Any,
+        endpoint: str,
+        request_params: Mapping[str, Any],
+    ) -> Mapping[str, Any]:
+        try:
+            async with session.get(
+                endpoint,
+                params=dict(request_params),
+            ) as response:
+                status = int(response.status)
+                if status in (401, 403):
+                    raise DataStreamError(
+                        "Polygon API key subscription tier does not support "
+                        f"historical tick data (HTTP {status})."
+                    )
+                if status < 200 or status >= 300:
+                    response_text = await response.text()
+                    raise DataStreamError(
+                        "Polygon historical trades request failed with "
+                        f"HTTP {status}: {response_text[:500]}"
+                    )
+
+                payload = await response.json(content_type=None)
+        except asyncio.CancelledError:
+            raise
+        except DataStreamError:
+            raise
+        except Exception as exc:
+            raise DataStreamError(
+                f"Polygon historical trades request failed: {exc}"
+            ) from exc
+
+        if not isinstance(payload, Mapping):
+            raise DataStreamError(
+                "Polygon historical trades response must be a mapping."
+            )
+        return payload
 
 
 class PolygonTradeStreamer(BaseTradeStreamer):
@@ -411,11 +550,7 @@ def create_trade_streamer_from_env(
     """Create an active provider adapter from runtime/env configuration."""
 
     env = _resolve_environ(environ)
-    resolved_provider = (
-        _clean_value(provider_name)
-        or _env_value(env, PROVIDER_ENV_VAR)
-        or DEFAULT_DATA_PROVIDER
-    ).lower()
+    resolved_provider = _resolve_provider_name(provider_name, env)
 
     if resolved_provider not in PROVIDER_REGISTRY:
         raise DataStreamError(f"unsupported data provider: {resolved_provider}")
@@ -424,8 +559,36 @@ def create_trade_streamer_from_env(
     return provider_cls(symbol=symbol, environ=env)
 
 
+def create_historical_client_from_env(
+    provider_name: Optional[str] = None,
+    environ: Optional[Mapping[str, str]] = None,
+) -> HistoricalDataClient:
+    """Create the tick-history adapter paired with the active live provider."""
+
+    env = _resolve_environ(environ)
+    resolved_provider = _resolve_provider_name(provider_name, env)
+    history_client_cls = HISTORICAL_PROVIDER_REGISTRY.get(resolved_provider)
+    if history_client_cls is None:
+        raise DataStreamError(
+            "historical tick data is not implemented for provider: "
+            f"{resolved_provider}"
+        )
+    return history_client_cls(environ=env)
+
+
 def _resolve_environ(environ: Optional[Mapping[str, str]]) -> Mapping[str, str]:
     return os.environ if environ is None else environ
+
+
+def _resolve_provider_name(
+    provider_name: Optional[str],
+    environ: Mapping[str, str],
+) -> str:
+    return (
+        _clean_value(provider_name)
+        or _env_value(environ, PROVIDER_ENV_VAR)
+        or DEFAULT_DATA_PROVIDER
+    ).lower()
 
 
 def _resolve_target_symbol(
@@ -467,6 +630,93 @@ def _clean_value(value: Optional[str]) -> Optional[str]:
         return None
     cleaned = str(value).strip()
     return cleaned or None
+
+
+def _create_polygon_rest_session() -> Any:
+    try:
+        import aiohttp
+    except ImportError as exc:
+        raise DataStreamError(
+            "The `aiohttp` package is required for Polygon historical data."
+        ) from exc
+
+    timeout = aiohttp.ClientTimeout(total=POLYGON_REST_TIMEOUT_SECONDS)
+    return aiohttp.ClientSession(timeout=timeout)
+
+
+def _validate_historical_request(
+    target_count: int,
+    end_timestamp_ms: int,
+) -> None:
+    if (
+        not isinstance(target_count, int)
+        or isinstance(target_count, bool)
+        or target_count <= 0
+    ):
+        raise DataStreamError("target_count must be a positive integer.")
+    if (
+        not isinstance(end_timestamp_ms, int)
+        or isinstance(end_timestamp_ms, bool)
+        or end_timestamp_ms <= 0
+    ):
+        raise DataStreamError(
+            "end_timestamp_ms must be a positive integer."
+        )
+
+
+def _polygon_history_results(
+    payload: Mapping[str, Any],
+) -> Sequence[Mapping[str, Any]]:
+    results = payload.get("results", ())
+    if results is None:
+        return ()
+    if (
+        not isinstance(results, Sequence)
+        or isinstance(results, (str, bytes))
+        or not all(isinstance(result, Mapping) for result in results)
+    ):
+        raise DataStreamError(
+            "Polygon historical trades results must be a sequence of mappings."
+        )
+    return results
+
+
+def _polygon_next_cursor(payload: Mapping[str, Any]) -> Optional[str]:
+    direct_cursor = _clean_value(payload.get("cursor"))
+    if direct_cursor is not None:
+        return direct_cursor
+
+    next_url = _clean_value(payload.get("next_url"))
+    if next_url is None:
+        return None
+
+    cursor_values = parse_qs(
+        urlsplit(next_url).query,
+        keep_blank_values=False,
+    ).get("cursor")
+    if not cursor_values or not _clean_value(cursor_values[0]):
+        raise DataStreamError(
+            "Polygon historical next_url did not contain a cursor."
+        )
+    return str(cursor_values[0])
+
+
+def _normalize_polygon_historical_trade(
+    trade: Mapping[str, Any],
+) -> dict[str, Any]:
+    try:
+        sip_timestamp_ns = int(trade["sip_timestamp"])
+        return normalize_trade_tick(
+            {
+                "p": trade["price"],
+                "s": trade["size"],
+                "t": sip_timestamp_ns // 1_000_000,
+            }
+        )
+    except (KeyError, TypeError, ValueError) as exc:
+        raise DataStreamError(
+            f"Polygon historical trade has an invalid schema: {exc}"
+        ) from exc
 
 
 def _decode_payload(raw_message: Any) -> Any:
@@ -579,22 +829,31 @@ PROVIDER_REGISTRY = {
     "polygon": PolygonTradeStreamer,
 }
 
+HISTORICAL_PROVIDER_REGISTRY = {
+    "polygon": PolygonHistoryClient,
+}
+
 
 __all__ = [
     "ALPACA_API_KEY_ENV_VAR",
     "ALPACA_SECRET_KEY_ENV_VAR",
     "DEFAULT_DATA_PROVIDER",
     "DEFAULT_TARGET_SYMBOL",
+    "HISTORICAL_PROVIDER_REGISTRY",
     "POLYGON_API_KEY_ENV_VAR",
     "POLYGON_EVENT_PREFIX",
+    "POLYGON_REST_API_URL",
+    "POLYGON_REST_MAX_PAGE_SIZE",
     "POLYGON_STOCKS_WS_URL",
     "POLYGON_WS_URL_ENV_VAR",
     "PROVIDER_ENV_VAR",
     "PROVIDER_REGISTRY",
     "TARGET_SYMBOL_ENV_VAR",
     "AlpacaTradeStreamer",
+    "PolygonHistoryClient",
     "PolygonTradeStreamer",
     "authenticate_and_subscribe_polygon",
+    "create_historical_client_from_env",
     "create_trade_streamer_from_env",
     "extract_alpaca_trade_ticks",
     "extract_polygon_trade_ticks",

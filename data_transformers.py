@@ -90,6 +90,16 @@ class RollingStatisticalTransformer:
 
         await self._emit(packet)
 
+    @property
+    def is_ready(self) -> bool:
+        """Return whether every multi-scale statistical tracker is saturated."""
+
+        return all(
+            tracker.is_ready
+            for scale_trackers in self._trackers.values()
+            for tracker in scale_trackers.values()
+        )
+
     @staticmethod
     def _validate_lookback_scales(lookback_scales: Sequence[int]) -> tuple[int, ...]:
         if isinstance(lookback_scales, (str, bytes)):

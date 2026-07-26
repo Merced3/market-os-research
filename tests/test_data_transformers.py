@@ -19,8 +19,10 @@ class RollingStatisticalTransformerTests(unittest.IsolatedAsyncioTestCase):
             sink=packets,
             lookback_scales=[2, 3],
         )
+        self.assertFalse(transformer.is_ready)
 
         await transformer.process_bar(_bar(0, open_price=100.0, close=101.0))
+        self.assertFalse(transformer.is_ready)
 
         self.assertEqual(
             packets,
@@ -63,6 +65,7 @@ class RollingStatisticalTransformerTests(unittest.IsolatedAsyncioTestCase):
                 tick_count=4,
             )
         )
+        self.assertTrue(transformer.is_ready)
         await transformer.process_bar(
             _bar(
                 2,

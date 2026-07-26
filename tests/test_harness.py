@@ -6,6 +6,7 @@ import io
 import math
 from pathlib import Path
 import sys
+from typing import Any, AsyncIterator, Mapping
 import unittest
 from unittest.mock import AsyncMock, patch
 
@@ -14,11 +15,73 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from data_stream import TickDeque  # noqa: E402
+from data_stream import HistoricalDataClient, TickDeque  # noqa: E402
 from tools import harness  # noqa: E402
 
 
 class HarnessTests(unittest.IsolatedAsyncioTestCase):
+    async def test_warm_boot_filters_overlap_and_preserves_future_ticks(
+        self,
+    ) -> None:
+        historical_client = _CumulativeHistoricalClient(
+            [_tick(timestamp) for timestamp in range(99, 105)]
+        )
+        pipeline_factory = _RecordingPipelineFactory(ready_after_ticks=3)
+        live_queue = TickDeque()
+        live_queue.append_many(
+            [_tick(timestamp) for timestamp in (103, 104, 105, 106)]
+        )
+
+        result = await harness.warm_boot_pipeline(
+            historical_client=historical_client,
+            symbol="TEST",
+            live_tick_queue=live_queue,
+            end_timestamp_ms=104,
+            fetch_increment=2,
+            pipeline_factory=pipeline_factory,
+        )
+
+        live_queue.close()
+        retained_live_ticks = await live_queue.pop_batch(max_items=10)
+
+        self.assertEqual(historical_client.requested_counts, [2, 4])
+        self.assertEqual(
+            [tick["t"] for tick in result.pipeline.tick_processor.ticks],
+            [101, 102, 103, 104],
+        )
+        self.assertEqual(result.final_historical_timestamp_ms, 104)
+        self.assertEqual(result.discarded_live_overlap_count, 2)
+        self.assertEqual(live_queue.stats.overlap_ticks_discarded, 2)
+        self.assertEqual(
+            [tick["t"] for tick in retained_live_ticks],
+            [105, 106],
+        )
+
+    async def test_warm_boot_expands_until_processor_reports_ready(
+        self,
+    ) -> None:
+        historical_client = _CumulativeHistoricalClient(
+            [_tick(timestamp) for timestamp in range(1, 11)]
+        )
+        pipeline_factory = _RecordingPipelineFactory(ready_after_ticks=5)
+
+        result = await harness.warm_boot_pipeline(
+            historical_client=historical_client,
+            symbol="TEST",
+            live_tick_queue=TickDeque(),
+            end_timestamp_ms=10,
+            fetch_increment=2,
+            pipeline_factory=pipeline_factory,
+        )
+
+        self.assertEqual(historical_client.requested_counts, [2, 4, 6])
+        self.assertEqual(
+            [len(processor.ticks) for processor in pipeline_factory.processors],
+            [2, 4, 6],
+        )
+        self.assertTrue(result.pipeline.is_ready)
+        self.assertEqual(result.historical_tick_count, 6)
+
     def test_parser_defaults_fuzz_off_and_accepts_flag(self) -> None:
         default_args = harness.build_parser().parse_args([])
         fuzz_args = harness.build_parser().parse_args(
@@ -210,6 +273,71 @@ class HarnessTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsInstance(outcomes[0], asyncio.CancelledError)
         self.assertIn("Simulation shutdown complete.", output.getvalue())
         self.assertEqual(lingering_tasks, [])
+
+
+class _CumulativeHistoricalClient(HistoricalDataClient):
+    def __init__(self, ticks: list[dict[str, Any]]) -> None:
+        self._ticks = [dict(tick) for tick in ticks]
+        self.requested_counts: list[int] = []
+
+    async def fetch_historical_ticks(
+        self,
+        symbol: str,
+        target_count: int,
+        end_timestamp_ms: int,
+    ) -> AsyncIterator[Mapping[str, Any]]:
+        del symbol
+        self.requested_counts.append(target_count)
+        eligible_ticks = [
+            tick
+            for tick in self._ticks
+            if int(tick["t"]) <= end_timestamp_ms
+        ]
+        for tick in sorted(
+            eligible_ticks,
+            key=lambda item: int(item["t"]),
+            reverse=True,
+        )[:target_count]:
+            yield dict(tick)
+
+
+class _RecordingReadyProcessor:
+    def __init__(self, ready_after_ticks: int) -> None:
+        self.ready_after_ticks = ready_after_ticks
+        self.ticks: list[dict[str, Any]] = []
+
+    @property
+    def is_ready(self) -> bool:
+        return len(self.ticks) >= self.ready_after_ticks
+
+    @property
+    def last_processed_time(self) -> float:
+        return float(len(self.ticks))
+
+    async def process_tick(self, tick: Mapping[str, Any]) -> None:
+        self.ticks.append(dict(tick))
+
+
+class _RecordingPipelineFactory:
+    def __init__(self, ready_after_ticks: int) -> None:
+        self.ready_after_ticks = ready_after_ticks
+        self.processors: list[_RecordingReadyProcessor] = []
+
+    def __call__(self) -> harness.InformationPipeline:
+        processor = _RecordingReadyProcessor(self.ready_after_ticks)
+        self.processors.append(processor)
+        return harness.InformationPipeline(
+            tick_processor=processor,
+            processors=(processor,),
+        )
+
+
+def _tick(timestamp: int) -> dict[str, Any]:
+    return {
+        "p": 100.0 + timestamp,
+        "s": 1,
+        "t": timestamp,
+    }
 
 
 if __name__ == "__main__":

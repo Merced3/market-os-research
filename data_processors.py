@@ -234,6 +234,12 @@ class RollingWelford:
         return len(self._values)
 
     @property
+    def is_ready(self) -> bool:
+        """Return whether the complete rolling reference frame is populated."""
+
+        return self.count >= self.N
+
+    @property
     def variance(self) -> float:
         if not self._values or self.M <= 0.0:
             return 0.0
@@ -330,6 +336,12 @@ class DynamicVolumeProcessor:
         """Return the monotonic timestamp of the last successfully processed tick."""
 
         return self._last_processed_time
+
+    @property
+    def is_ready(self) -> bool:
+        """Return whether the processor's rolling volume baseline is saturated."""
+
+        return self.rolling_volume.is_ready
 
     @property
     def _completion_threshold(self) -> float:

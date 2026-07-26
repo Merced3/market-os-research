@@ -32,8 +32,8 @@ Modes:
         records to the console.
 
     clean
-        Build the standard provider ingestion stack, drain one `TickDeque`, and
-        render standardized `{p, s, t}` ticks on a self-updating terminal line.
+        Start the live provider queue, rehydrate the mathematical pipeline from
+        tick history, remove overlap, and render standardized `{p, s, t}` ticks.
 
     simulate
         Bypass the network layer and inject realistic synthetic ticks directly
@@ -54,6 +54,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 from contextlib import suppress
+from dataclasses import dataclass
 import json
 import os
 from pathlib import Path
@@ -74,9 +75,18 @@ from data_providers import (  # noqa: E402
     PROVIDER_ENV_VAR,
     PROVIDER_REGISTRY,
     TARGET_SYMBOL_ENV_VAR,
+    create_historical_client_from_env,
     create_trade_streamer_from_env,
 )
-from data_stream import DataStreamError, TickDeque, ingest_trade_stream  # noqa: E402
+from data_stream import (  # noqa: E402
+    BaseTradeStreamer,
+    DataStreamError,
+    HistoricalDataClient,
+    Processor,
+    TickDeque,
+    TickProcessor,
+    ingest_trade_stream,
+)
 from data_processors import DynamicVolumeProcessor  # noqa: E402
 from data_transformers import RollingStatisticalTransformer  # noqa: E402
 from engine_research.matrix_builder import MatrixBuilder  # noqa: E402
@@ -99,7 +109,40 @@ WATCHDOG_CHECK_INTERVAL_SECONDS = 0.5
 WATCHDOG_STALE_AFTER_SECONDS = 1.0
 SIMULATED_STALL_AFTER_TICKS = 3_000
 SIMULATED_STALL_DURATION_SECONDS = 3.0
+# REST transport granularity only. Mathematical readiness terminates hydration.
+WARM_BOOT_FETCH_INCREMENT = 5_000
 ASYNCIO_TEARDOWN_FILES = ("asyncio/sslproto.py", "asyncio/proactor_events.py")
+
+
+@dataclass(frozen=True)
+class InformationPipeline:
+    """Explicit tick-processing graph and its readiness-owning stages."""
+
+    tick_processor: TickProcessor
+    processors: tuple[Processor, ...]
+
+    def __post_init__(self) -> None:
+        if not self.processors:
+            raise DataStreamError(
+                "InformationPipeline requires readiness processors."
+            )
+
+    @property
+    def is_ready(self) -> bool:
+        return all(processor.is_ready for processor in self.processors)
+
+    async def process_tick(self, tick: dict[str, Any]) -> None:
+        await self.tick_processor.process_tick(tick)
+
+
+@dataclass(frozen=True)
+class WarmBootResult:
+    """Completed historical hydration and live-overlap filter result."""
+
+    pipeline: InformationPipeline
+    historical_tick_count: int
+    final_historical_timestamp_ms: int
+    discarded_live_overlap_count: int
 
 
 def load_project_env(project_root: Path = PROJECT_ROOT) -> Optional[Path]:
@@ -176,12 +219,28 @@ async def run_raw_mode(symbol: str, provider: str) -> None:
         await provider_instance.disconnect()
 
 
-async def run_clean_mode(symbol: str, provider: str) -> None:
+async def run_clean_mode(
+    symbol: str,
+    provider: str,
+    *,
+    live_provider: Optional[BaseTradeStreamer] = None,
+    historical_client: Optional[HistoricalDataClient] = None,
+    pipeline_factory: Optional[Callable[[], InformationPipeline]] = None,
+    history_fetch_increment: int = WARM_BOOT_FETCH_INCREMENT,
+    end_timestamp_ms: Optional[int] = None,
+) -> None:
     tick_queue = TickDeque()
     stop_event = asyncio.Event()
-    provider_instance = create_trade_streamer_from_env(
-        provider_name=provider,
-        symbol=symbol,
+    provider_instance = (
+        live_provider
+        or create_trade_streamer_from_env(
+            provider_name=provider,
+            symbol=symbol,
+        )
+    )
+    history_instance = (
+        historical_client
+        or create_historical_client_from_env(provider_name=provider)
     )
     ingest_task = asyncio.create_task(
         ingest_trade_stream(provider_instance, tick_queue, stop_event=stop_event)
@@ -196,7 +255,29 @@ async def run_clean_mode(symbol: str, provider: str) -> None:
         if not await _check_clean_connection_state(ingest_task):
             return
 
-        processor = _build_information_processor()
+        # Anchor only after the live subscription is healthy. Everything at
+        # or before this instant is covered by REST and filtered from the
+        # already-buffering live queue, preventing both gaps and duplicates.
+        historical_end_timestamp_ms = (
+            int(time.time() * 1000)
+            if end_timestamp_ms is None
+            else end_timestamp_ms
+        )
+        warm_boot = await warm_boot_pipeline(
+            historical_client=history_instance,
+            symbol=symbol,
+            live_tick_queue=tick_queue,
+            end_timestamp_ms=historical_end_timestamp_ms,
+            fetch_increment=history_fetch_increment,
+            pipeline_factory=pipeline_factory,
+        )
+        processor = warm_boot.pipeline.tick_processor
+        print(
+            "Status: Warm Boot Ready | "
+            f"history_ticks={warm_boot.historical_tick_count:,} | "
+            "overlap_discarded="
+            f"{warm_boot.discarded_live_overlap_count:,}"
+        )
         watchdog = _build_pipeline_watchdog(provider_instance, processor)
         watchdog_task = asyncio.create_task(
             watchdog.start(check_interval=WATCHDOG_CHECK_INTERVAL_SECONDS),
@@ -325,7 +406,7 @@ async def _display_queue(
     tick_queue: TickDeque,
     source_label: str,
     producer_task: Optional[asyncio.Task[Any]] = None,
-    processor: Optional[DynamicVolumeProcessor] = None,
+    processor: Optional[TickProcessor] = None,
     simulate_stall: bool = False,
 ) -> None:
     total_ticks_seen = 0
@@ -527,22 +608,104 @@ class _SimulationFeedPulse:
         self._last_network_read_time = time.monotonic()
 
 
-def _build_information_processor() -> DynamicVolumeProcessor:
-    matrix_builder = MatrixBuilder(max_rows=10_000)
+def _build_information_pipeline() -> InformationPipeline:
+    matrix_builder = MatrixBuilder()
     transformer = RollingStatisticalTransformer(
         sink=matrix_builder.process_packet,
         lookback_scales=[2],
     )
-    return DynamicVolumeProcessor(
+    processor = DynamicVolumeProcessor(
         sink=transformer.process_bar,
         lookback_window=1,
         initial_volume_floor=10.0,
     )
+    return InformationPipeline(
+        tick_processor=processor,
+        processors=(processor, transformer),
+    )
+
+
+def _build_information_processor() -> DynamicVolumeProcessor:
+    pipeline = _build_information_pipeline()
+    processor = pipeline.tick_processor
+    if not isinstance(processor, DynamicVolumeProcessor):
+        raise DataStreamError(
+            "default pipeline did not create DynamicVolumeProcessor."
+        )
+    return processor
+
+
+async def warm_boot_pipeline(
+    historical_client: HistoricalDataClient,
+    symbol: str,
+    live_tick_queue: TickDeque,
+    end_timestamp_ms: int,
+    fetch_increment: int = WARM_BOOT_FETCH_INCREMENT,
+    pipeline_factory: Optional[Callable[[], InformationPipeline]] = None,
+) -> WarmBootResult:
+    """Hydrate a fresh pipeline until its explicit readiness contract passes."""
+
+    if (
+        not isinstance(fetch_increment, int)
+        or isinstance(fetch_increment, bool)
+        or fetch_increment <= 0
+    ):
+        raise DataStreamError("fetch_increment must be a positive integer.")
+    if (
+        not isinstance(end_timestamp_ms, int)
+        or isinstance(end_timestamp_ms, bool)
+        or end_timestamp_ms <= 0
+    ):
+        raise DataStreamError(
+            "end_timestamp_ms must be a positive integer."
+        )
+
+    build_pipeline = pipeline_factory or _build_information_pipeline
+    target_count = fetch_increment
+
+    while True:
+        historical_ticks = [
+            dict(tick)
+            async for tick in historical_client.fetch_historical_ticks(
+                symbol=symbol,
+                target_count=target_count,
+                end_timestamp_ms=end_timestamp_ms,
+            )
+        ]
+        if len(historical_ticks) != target_count:
+            raise DataStreamError(
+                "historical client returned "
+                f"{len(historical_ticks)} of {target_count} requested ticks."
+            )
+
+        # Widen from the same anchor and rebuild. Applying a newly fetched
+        # older chunk to an already-recent state would reverse causality.
+        chronological_ticks = sorted(
+            historical_ticks,
+            key=lambda tick: int(tick["t"]),
+        )
+        candidate_pipeline = build_pipeline()
+        for tick in chronological_ticks:
+            await candidate_pipeline.process_tick(tick)
+
+        if candidate_pipeline.is_ready:
+            final_timestamp_ms = int(chronological_ticks[-1]["t"])
+            discarded_count = live_tick_queue.discard_through(
+                final_timestamp_ms
+            )
+            return WarmBootResult(
+                pipeline=candidate_pipeline,
+                historical_tick_count=len(chronological_ticks),
+                final_historical_timestamp_ms=final_timestamp_ms,
+                discarded_live_overlap_count=discarded_count,
+            )
+
+        target_count += fetch_increment
 
 
 def _build_pipeline_watchdog(
     provider: Any,
-    processor: DynamicVolumeProcessor,
+    processor: TickProcessor,
 ) -> SystemWatchdog:
     return SystemWatchdog(
         {

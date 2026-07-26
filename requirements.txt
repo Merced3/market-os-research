@@ -4,3 +4,4 @@ pandas
 websockets
 pytest
 alpaca-py
+aiohttp
