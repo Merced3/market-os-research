@@ -79,7 +79,7 @@ To defend against architectural drift and provide clear context for future codeb
 
 ---
 
-### Phase 3: Robustness & Microstructural Integrity — ACTIVE
+### Phase 3: Robustness & Microstructural Integrity — CLOSED
 
 *Focusing on immunizing the pipeline against exchange-level anomalies, bounding the system's hardware resource footprint, and verifying continuous 24/7 structural stability.*
 
@@ -113,6 +113,30 @@ To defend against architectural drift and provide clear context for future codeb
     - [x] **Historical REST API Adapter:** Engineer a one-shot ingestion module (e.g., in `data_providers.py`) to query the broker for the exact trailing ticks/trades required to fully saturate the `RollingWelford` and `MatrixBuilder` Ring Buffers.
     - [x] **Idempotent Startup Sequence:** Modify the `harness.py` execution pipeline to run the historical REST payload through the `DynamicVolumeProcessor` at maximum CPU speed, seamlessly and automatically swapping to the live `asyncio` WebSocket stream the moment the historical timeline reaches the present millisecond.
 
-### Phase 4: Live Deployment & Execution Integration — PENDING
+### Phase 4: Live Deployment & The Leaderboard — ACTIVE
 
-*Waiting for the completion of Phase 3.*
+**The Goal:** Transform the mathematically sound pipeline into a headless, continuously running production daemon that mines patterns, calculates statistical edges, and safely stores its findings into a permanent, decoupled database.
+
+- [ ] **Milestone 1: Episodic Alpha Extraction (The Walk-Forward Heartbeat)**
+  - **The Thesis:** The live ingestion stream cannot pause to evaluate millions of mathematical permutations tick-by-tick without crashing the websocket. To bridge the gap between raw matrix data and the permanent database, the engine must extract alpha episodically. It will periodically take a "snapshot" of its short-term memory (the 10,000-bar Ring Buffer) and hand that data off to the existing Pattern Miner in a completely isolated background thread. The Miner will run a rigid Walk-Forward validation (Train/Test split) over the snapshot, extracting only the patterns that prove out-of-sample statistical edge, and yield them for database storage.
+  - **Tasks:**
+    - [ ] **The Evaluation Heartbeat:** Engineer a synchronous coordinator inside the live stream loop that counts completed Information Bars. Every $X$ bars (e.g., every 1,000 bars), it triggers an evaluation cycle without pausing the ingestion of new live ticks.
+    - [ ] **Non-Blocking Snapshot Handoff:** Build a mechanism to safely pull a `.snapshot()` from the `MatrixBuilder` (avoiding thread race conditions) and execute the `pattern_miner.py` and `walk_forward_validator.py` pipelines in a background thread (`asyncio.to_thread`), returning the surviving out-of-sample `AlphaManifest` dataframe.
+
+- [ ] **Milestone 2: Institutional Memory (The Decoupled Database)**
+  - **The Thesis:** The engine processes data at lightning speed. If it pauses to write its discoveries to a hard drive, the live market data will pile up and crash the system. Therefore, the engine's long-term pattern evidence must be permanently stored locally in a completely decoupled, background manner. This lightweight local memory ensures the engine never bottlenecks, while acting as an independent node that can later be synced to a central PostgreSQL brain.
+  - **Tasks:**
+    - [ ] **Storage Contract Integration:** Wire up the existing `SQLiteManifestAdapter` (from `database_adapter.py`) to act as the primary local persistence layer.
+    - [ ] **Asynchronous Batch Writer:** Engineer a non-blocking background worker (e.g., an `asyncio.Queue` with `run_in_executor`) that collects the pattern outputs from the Miner and flushes them to disk safely in batches, completely insulated from the high-speed live WebSocket thread.
+
+- [ ] **Milestone 3: The Headless Production Daemon**
+  - **The Thesis:** The engine must run continuously on a remote server (or local machine) without human intervention. Terminal UI output (like the harness) is a bottleneck and a liability in production that steals CPU cycles from the math engine.
+  - **Tasks:**
+    - [ ] **The Daemon Script (`main.py`):** Wire the entire pipeline (Live Provider + Warm Boot + Processors + Miner + Async Database Writer) into a single, headless executable script. This script must construct the primary `asyncio` event loop and explicitly manage the Walk-Forward Heartbeat coordinator.
+    - [ ] **Strict Telemetry Integration:** Wire the pipeline to route all outputs through the existing `core_shared/system_logger.py`, enforcing strict file-based rotating logging for critical state shifts and suppressing all `stdout` console printing.
+
+- [ ] **Milestone 4: The Decoupled Observer Interface**
+  - **The Thesis:** The visual representation of the system must not impact its execution speed. A read-only interface provides human insight into the live edge without touching the core engine. By parameterizing the data source, this same UI can safely monitor offline Monte Carlo stress tests without risking the injection of fake simulated data into the live production database.
+  - **Tasks:**
+    - [ ] **The Leaderboard Query:** Write a decoupled script that safely connects to the `SQLite` database in read-only mode, extracting and formatting the top permutations sorted by out-of-sample statistical significance.
+    - [ ] **The Parameterized Observer UI:** Create a simple terminal dashboard (e.g., using `rich` or `curses`) that periodically polls the database query. It must accept a target database path argument so it can instantly switch between watching live production data and offline simulation data.
