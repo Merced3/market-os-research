@@ -53,16 +53,33 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+from collections import deque
 from contextlib import suppress
+from copy import deepcopy
 from dataclasses import dataclass
+import inspect
 import json
+import logging
 import os
 from pathlib import Path
 import random
 import sys
+from threading import RLock
 import time
 from types import TracebackType
-from typing import Any, AsyncIterator, Awaitable, Callable, Iterable, Optional
+from typing import (
+    Any,
+    AsyncIterator,
+    Awaitable,
+    Callable,
+    Iterable,
+    Mapping,
+    Optional,
+    Sequence,
+    Union,
+)
+
+import pandas as pd
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -89,9 +106,19 @@ from data_stream import (  # noqa: E402
 )
 from data_processors import DynamicVolumeProcessor  # noqa: E402
 from data_transformers import RollingStatisticalTransformer  # noqa: E402
+from core_shared.config import X_NUM_SAMPLES, Y_FORWARD_WINDOW  # noqa: E402
+from core_shared.system_logger import get_system_logger  # noqa: E402
 from engine_research.matrix_builder import MatrixBuilder  # noqa: E402
+from engine_research.pattern_miner import FixedHorizonCalculator  # noqa: E402
+from engine_research.walk_forward_validator import (  # noqa: E402
+    evaluate_forward_performance,
+    split_walk_forward,
+    train_alpha_manifest,
+)
 from core_shared.watchdog import SystemWatchdog  # noqa: E402
 
+
+logger = get_system_logger(__name__)
 
 DEFAULT_PROVIDER = DEFAULT_DATA_PROVIDER
 DEFAULT_SYMBOL = DEFAULT_TARGET_SYMBOL
@@ -111,7 +138,158 @@ SIMULATED_STALL_AFTER_TICKS = 3_000
 SIMULATED_STALL_DURATION_SECONDS = 3.0
 # REST transport granularity only. Mathematical readiness terminates hydration.
 WARM_BOOT_FETCH_INCREMENT = 5_000
+HEARTBEAT_INTERVAL_BARS = 1_000
 ASYNCIO_TEARDOWN_FILES = ("asyncio/sslproto.py", "asyncio/proactor_events.py")
+
+
+BarConsumer = Callable[[dict[str, Any]], Union[Awaitable[None], None]]
+AlphaSnapshotEvaluator = Callable[
+    [Sequence[Mapping[str, object]], Sequence[Mapping[str, object]]],
+    pd.DataFrame,
+]
+
+
+class EvaluationHeartbeat:
+    """Count completed live bars and schedule isolated alpha evaluations."""
+
+    def __init__(
+        self,
+        downstream: BarConsumer,
+        matrix_builder: MatrixBuilder,
+        evaluator: AlphaSnapshotEvaluator,
+        interval_bars: int = HEARTBEAT_INTERVAL_BARS,
+        max_bars: Optional[int] = None,
+        system_logger: Optional[logging.Logger] = None,
+    ) -> None:
+        if not callable(downstream):
+            raise DataStreamError("downstream must be a callable bar consumer.")
+        if not callable(evaluator):
+            raise DataStreamError("evaluator must be callable.")
+        if (
+            not isinstance(interval_bars, int)
+            or isinstance(interval_bars, bool)
+            or interval_bars <= 0
+        ):
+            raise DataStreamError("interval_bars must be a positive integer.")
+
+        bar_capacity = matrix_builder.max_rows if max_bars is None else max_bars
+        if (
+            not isinstance(bar_capacity, int)
+            or isinstance(bar_capacity, bool)
+            or bar_capacity <= 0
+        ):
+            raise DataStreamError("max_bars must be a positive integer.")
+
+        self.downstream = downstream
+        self.matrix_builder = matrix_builder
+        self.evaluator = evaluator
+        self.interval_bars = interval_bars
+        self.max_bars = bar_capacity
+        self.logger = system_logger or logger
+        self._bars: deque[dict[str, Any]] = deque(maxlen=bar_capacity)
+        self._bars_lock = RLock()
+        self._enabled = False
+        self._completed_bar_count = 0
+        self._evaluation_count = 0
+        self._evaluation_tasks: set[asyncio.Task[pd.DataFrame]] = set()
+        self._last_manifest: Optional[pd.DataFrame] = None
+
+    @property
+    def completed_bar_count(self) -> int:
+        return self._completed_bar_count
+
+    @property
+    def evaluation_count(self) -> int:
+        return self._evaluation_count
+
+    @property
+    def last_manifest(self) -> Optional[pd.DataFrame]:
+        if self._last_manifest is None:
+            return None
+        return self._last_manifest.copy(deep=True)
+
+    def enable(self, reset_count: bool = True) -> None:
+        """Enable live-bar counting without discarding rehydrated memory."""
+
+        if reset_count:
+            self._completed_bar_count = 0
+        self._enabled = True
+
+    def disable(self) -> None:
+        self._enabled = False
+
+    async def process_bar(self, bar: dict[str, Any]) -> None:
+        """Synchronously forward, retain, count, and trigger one completed bar."""
+
+        result = self.downstream(bar)
+        if inspect.isawaitable(result):
+            await result
+
+        with self._bars_lock:
+            self._bars.append(deepcopy(bar))
+
+        if not self._enabled:
+            return
+
+        self._completed_bar_count += 1
+        if self._completed_bar_count % self.interval_bars != 0:
+            return
+
+        bars_snapshot = self.snapshot_bars()
+        matrix_snapshot = self.matrix_builder.snapshot()
+        self._evaluation_count += 1
+        task = asyncio.create_task(
+            self._evaluate_snapshot(bars_snapshot, matrix_snapshot),
+            name=f"alpha-evaluation-{self._evaluation_count}",
+        )
+        self._evaluation_tasks.add(task)
+        task.add_done_callback(self._evaluation_tasks.discard)
+
+    def snapshot_bars(self) -> list[dict[str, Any]]:
+        """Return a thread-safe deep copy of the retained bar window."""
+
+        with self._bars_lock:
+            return deepcopy(list(self._bars))
+
+    async def wait_for_idle(self) -> None:
+        """Await every evaluation already scheduled by this heartbeat."""
+
+        while self._evaluation_tasks:
+            await asyncio.gather(*tuple(self._evaluation_tasks))
+
+    async def shutdown(self) -> None:
+        self.disable()
+        await self.wait_for_idle()
+
+    async def _evaluate_snapshot(
+        self,
+        bars_snapshot: list[dict[str, Any]],
+        matrix_snapshot: list[dict[str, Any]],
+    ) -> pd.DataFrame:
+        try:
+            manifest = await asyncio.to_thread(
+                self.evaluator,
+                bars_snapshot,
+                matrix_snapshot,
+            )
+            if not isinstance(manifest, pd.DataFrame):
+                raise DataStreamError(
+                    "alpha evaluator must return a pandas DataFrame."
+                )
+            self._last_manifest = manifest.copy(deep=True)
+            self.logger.info(
+                "Alpha heartbeat completed | bars=%d | matrix_rows=%d | "
+                "manifest_shape=%s",
+                len(bars_snapshot),
+                len(matrix_snapshot),
+                manifest.shape,
+            )
+            return manifest
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            self.logger.exception("Alpha heartbeat evaluation failed.")
+            return pd.DataFrame()
 
 
 @dataclass(frozen=True)
@@ -120,6 +298,7 @@ class InformationPipeline:
 
     tick_processor: TickProcessor
     processors: tuple[Processor, ...]
+    evaluation_heartbeat: Optional[EvaluationHeartbeat] = None
 
     def __post_init__(self) -> None:
         if not self.processors:
@@ -133,6 +312,14 @@ class InformationPipeline:
 
     async def process_tick(self, tick: dict[str, Any]) -> None:
         await self.tick_processor.process_tick(tick)
+
+    def enable_live_evaluations(self) -> None:
+        if self.evaluation_heartbeat is not None:
+            self.evaluation_heartbeat.enable(reset_count=True)
+
+    async def shutdown_evaluations(self) -> None:
+        if self.evaluation_heartbeat is not None:
+            await self.evaluation_heartbeat.shutdown()
 
 
 @dataclass(frozen=True)
@@ -247,6 +434,7 @@ async def run_clean_mode(
     )
     watchdog: Optional[SystemWatchdog] = None
     watchdog_task: Optional[asyncio.Task[Any]] = None
+    active_pipeline: Optional[InformationPipeline] = None
 
     print(f"Connecting to {provider} clean stream for {symbol}.")
     print("Press Ctrl+C to exit cleanly.\n")
@@ -271,7 +459,9 @@ async def run_clean_mode(
             fetch_increment=history_fetch_increment,
             pipeline_factory=pipeline_factory,
         )
-        processor = warm_boot.pipeline.tick_processor
+        active_pipeline = warm_boot.pipeline
+        active_pipeline.enable_live_evaluations()
+        processor = active_pipeline.tick_processor
         print(
             "Status: Warm Boot Ready | "
             f"history_ticks={warm_boot.historical_tick_count:,} | "
@@ -290,10 +480,15 @@ async def run_clean_mode(
             processor=processor,
         )
     finally:
+        if active_pipeline is not None:
+            if active_pipeline.evaluation_heartbeat is not None:
+                active_pipeline.evaluation_heartbeat.disable()
         await _stop_pipeline_watchdog(watchdog, watchdog_task)
         stop_event.set()
-        tick_queue.close()
         await _cancel_tasks((ingest_task,))
+        if active_pipeline is not None:
+            await active_pipeline.shutdown_evaluations()
+        tick_queue.close()
         print("\nClean stream shutdown complete.")
 
 
@@ -309,7 +504,9 @@ async def run_simulate_mode(
     _attach_single_tick_append(tick_queue)
     stop_event = asyncio.Event()
     feed_pulse = _SimulationFeedPulse()
-    processor = _build_information_processor()
+    pipeline = _build_information_pipeline()
+    pipeline.enable_live_evaluations()
+    processor = pipeline.tick_processor
     watchdog = _build_pipeline_watchdog(feed_pulse, processor)
     watchdog_task = asyncio.create_task(
         watchdog.start(check_interval=WATCHDOG_CHECK_INTERVAL_SECONDS),
@@ -322,6 +519,7 @@ async def run_simulate_mode(
             symbol=symbol,
             fuzz=fuzz,
             feed_pulse=feed_pulse,
+            close_queue_on_exit=False,
         )
     )
 
@@ -340,15 +538,18 @@ async def run_simulate_mode(
             simulate_stall=simulate_stall,
         )
     finally:
+        if pipeline.evaluation_heartbeat is not None:
+            pipeline.evaluation_heartbeat.disable()
         await _stop_pipeline_watchdog(watchdog, watchdog_task)
         stop_event.set()
-        tick_queue.close()
         await _cancel_tasks((simulator_task,))
+        await pipeline.shutdown_evaluations()
+        tick_queue.close()
         print("\nSimulation shutdown complete.")
 
 
 async def run_stress_test_mode(symbol: str, fuzz: bool) -> None:
-    """Drive synthetic ticks through the real Information-Space pipeline."""
+    """Drive ticks through a direct pipeline without episodic research tasks."""
 
     del symbol
 
@@ -508,6 +709,7 @@ async def _inject_simulated_ticks(
     symbol: str,
     fuzz: bool = False,
     feed_pulse: Optional["_SimulationFeedPulse"] = None,
+    close_queue_on_exit: bool = True,
 ) -> None:
     del symbol
 
@@ -528,7 +730,8 @@ async def _inject_simulated_ticks(
                 )
             )
     finally:
-        tick_queue.close()
+        if close_queue_on_exit:
+            tick_queue.close()
 
 
 async def _synthetic_tick_generator(
@@ -608,20 +811,73 @@ class _SimulationFeedPulse:
         self._last_network_read_time = time.monotonic()
 
 
-def _build_information_pipeline() -> InformationPipeline:
+def evaluate_alpha_snapshot(
+    bars_snapshot: Sequence[Mapping[str, object]],
+    matrix_snapshot: Sequence[Mapping[str, object]],
+) -> pd.DataFrame:
+    """Mine and validate one synchronized, immutable Information-Space window."""
+
+    if len(bars_snapshot) != len(matrix_snapshot):
+        raise DataStreamError(
+            "alpha snapshots must contain the same number of bars and matrix rows."
+        )
+    if len(bars_snapshot) < 2:
+        return pd.DataFrame()
+
+    bars = [dict(bar) for bar in bars_snapshot]
+    matrix_rows = [dict(row) for row in matrix_snapshot]
+    for index, (bar, row) in enumerate(zip(bars, matrix_rows)):
+        if "bar_id" not in bar or "bar_id" not in row:
+            raise DataStreamError(
+                "alpha snapshot records must include bar_id."
+            )
+        if int(bar["bar_id"]) != int(row["bar_id"]):
+            raise DataStreamError(
+                f"alpha snapshot bar_id mismatch at row {index}."
+            )
+
+    split = split_walk_forward(bars, matrix_rows)
+    outcome_calculator = FixedHorizonCalculator(
+        forward_window=Y_FORWARD_WINDOW
+    )
+    alpha_manifest = train_alpha_manifest(
+        split.train_bars,
+        split.train_matrix_rows,
+        min_support=X_NUM_SAMPLES,
+        outcome_calculator=outcome_calculator,
+    )
+    return evaluate_forward_performance(
+        split.test_bars,
+        split.test_matrix_rows,
+        alpha_manifest,
+        outcome_calculator=outcome_calculator,
+    )
+
+
+def _build_information_pipeline(
+    heartbeat_interval_bars: int = HEARTBEAT_INTERVAL_BARS,
+    alpha_evaluator: AlphaSnapshotEvaluator = evaluate_alpha_snapshot,
+) -> InformationPipeline:
     matrix_builder = MatrixBuilder()
     transformer = RollingStatisticalTransformer(
         sink=matrix_builder.process_packet,
         lookback_scales=[2],
     )
+    evaluation_heartbeat = EvaluationHeartbeat(
+        downstream=transformer.process_bar,
+        matrix_builder=matrix_builder,
+        evaluator=alpha_evaluator,
+        interval_bars=heartbeat_interval_bars,
+    )
     processor = DynamicVolumeProcessor(
-        sink=transformer.process_bar,
+        sink=evaluation_heartbeat.process_bar,
         lookback_window=1,
         initial_volume_floor=10.0,
     )
     return InformationPipeline(
         tick_processor=processor,
         processors=(processor, transformer),
+        evaluation_heartbeat=evaluation_heartbeat,
     )
 
 

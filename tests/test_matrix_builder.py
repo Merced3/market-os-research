@@ -121,6 +121,31 @@ class MatrixBuilderTests(unittest.IsolatedAsyncioTestCase):
             [2, 3, 4],
         )
 
+    async def test_snapshot_is_a_deeply_isolated_copy(self) -> None:
+        builder = MatrixBuilder(max_rows=3)
+        source_metadata = {
+            "name": "dynamic_volume",
+            "labels": ["rehydrated"],
+        }
+        await builder.process_packet(
+            {
+                "bar_id": 1,
+                "source_processor": source_metadata,
+                "Z_price_v20": 0.0,
+            }
+        )
+
+        snapshot = builder.snapshot()
+        snapshot[0]["source_processor"]["labels"].append("mutated")
+        snapshot[0]["Z_price_v20_baseline"] = 0
+
+        retained_row = builder.snapshot()[0]
+        self.assertEqual(
+            retained_row["source_processor"]["labels"],
+            ["rehydrated"],
+        )
+        self.assertEqual(retained_row["Z_price_v20_baseline"], 1)
+
     def test_rejects_invalid_max_rows(self) -> None:
         for invalid_max_rows in (0, -1, True, 1.5):
             with self.subTest(max_rows=invalid_max_rows):

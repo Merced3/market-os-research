@@ -6,9 +6,12 @@ import io
 import math
 from pathlib import Path
 import sys
+import threading
 from typing import Any, AsyncIterator, Mapping
 import unittest
 from unittest.mock import AsyncMock, patch
+
+import pandas as pd
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -16,6 +19,7 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from data_stream import HistoricalDataClient, TickDeque  # noqa: E402
+from engine_research.matrix_builder import MatrixBuilder  # noqa: E402
 from tools import harness  # noqa: E402
 
 
@@ -274,6 +278,133 @@ class HarnessTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Simulation shutdown complete.", output.getvalue())
         self.assertEqual(lingering_tasks, [])
 
+    async def test_evaluation_heartbeat_triggers_at_exact_bar_interval(
+        self,
+    ) -> None:
+        existing_tasks = set(asyncio.all_tasks())
+        builder = MatrixBuilder(max_rows=10)
+        evaluations: list[tuple[tuple[int, ...], tuple[int, ...]]] = []
+        evaluations_lock = threading.Lock()
+
+        async def downstream(bar: dict[str, Any]) -> None:
+            await builder.process_packet(_matrix_packet(bar))
+
+        def evaluator(
+            bars: list[Mapping[str, object]],
+            matrix_rows: list[Mapping[str, object]],
+        ) -> pd.DataFrame:
+            with evaluations_lock:
+                evaluations.append(
+                    (
+                        tuple(int(bar["bar_id"]) for bar in bars),
+                        tuple(int(row["bar_id"]) for row in matrix_rows),
+                    )
+                )
+            return pd.DataFrame()
+
+        heartbeat = harness.EvaluationHeartbeat(
+            downstream=downstream,
+            matrix_builder=builder,
+            evaluator=evaluator,
+            interval_bars=2,
+        )
+        heartbeat.enable()
+
+        try:
+            for bar_id in range(5):
+                await heartbeat.process_bar(_information_bar(bar_id))
+            await asyncio.wait_for(heartbeat.wait_for_idle(), timeout=2.0)
+
+            with evaluations_lock:
+                ordered_evaluations = sorted(
+                    evaluations,
+                    key=lambda item: len(item[0]),
+                )
+            self.assertEqual(heartbeat.completed_bar_count, 5)
+            self.assertEqual(heartbeat.evaluation_count, 2)
+            self.assertEqual(
+                ordered_evaluations,
+                [
+                    ((0, 1), (0, 1)),
+                    ((0, 1, 2, 3), (0, 1, 2, 3)),
+                ],
+            )
+        finally:
+            await asyncio.wait_for(heartbeat.shutdown(), timeout=2.0)
+
+        await asyncio.sleep(0)
+        lingering_tasks = [
+            task
+            for task in asyncio.all_tasks()
+            if task not in existing_tasks and not task.done()
+        ]
+        self.assertEqual(lingering_tasks, [])
+
+    async def test_evaluation_thread_does_not_block_bar_ingestion(self) -> None:
+        existing_tasks = set(asyncio.all_tasks())
+        builder = MatrixBuilder(max_rows=10)
+        processed_bar_ids: list[int] = []
+        evaluation_started = threading.Event()
+        release_evaluation = threading.Event()
+        worker_thread_ids: list[int] = []
+        event_loop_thread_id = threading.get_ident()
+
+        async def downstream(bar: dict[str, Any]) -> None:
+            await builder.process_packet(_matrix_packet(bar))
+            processed_bar_ids.append(int(bar["bar_id"]))
+
+        def evaluator(
+            bars: list[Mapping[str, object]],
+            matrix_rows: list[Mapping[str, object]],
+        ) -> pd.DataFrame:
+            del bars, matrix_rows
+            worker_thread_ids.append(threading.get_ident())
+            evaluation_started.set()
+            release_evaluation.wait(timeout=2.0)
+            return pd.DataFrame([{"serial_number": "SR_background"}])
+
+        heartbeat = harness.EvaluationHeartbeat(
+            downstream=downstream,
+            matrix_builder=builder,
+            evaluator=evaluator,
+            interval_bars=2,
+        )
+        heartbeat.enable()
+
+        try:
+            await heartbeat.process_bar(_information_bar(0))
+            await heartbeat.process_bar(_information_bar(1))
+
+            for _ in range(100):
+                if evaluation_started.is_set():
+                    break
+                await asyncio.sleep(0.01)
+            self.assertTrue(evaluation_started.is_set())
+
+            await asyncio.wait_for(
+                heartbeat.process_bar(_information_bar(2)),
+                timeout=0.25,
+            )
+            self.assertEqual(processed_bar_ids, [0, 1, 2])
+            self.assertEqual(heartbeat.completed_bar_count, 3)
+        finally:
+            release_evaluation.set()
+            await asyncio.wait_for(heartbeat.shutdown(), timeout=2.0)
+
+        self.assertTrue(worker_thread_ids)
+        self.assertNotEqual(worker_thread_ids[0], event_loop_thread_id)
+        self.assertEqual(
+            heartbeat.last_manifest["serial_number"].tolist(),
+            ["SR_background"],
+        )
+        await asyncio.sleep(0)
+        lingering_tasks = [
+            task
+            for task in asyncio.all_tasks()
+            if task not in existing_tasks and not task.done()
+        ]
+        self.assertEqual(lingering_tasks, [])
+
 
 class _CumulativeHistoricalClient(HistoricalDataClient):
     def __init__(self, ticks: list[dict[str, Any]]) -> None:
@@ -337,6 +468,29 @@ def _tick(timestamp: int) -> dict[str, Any]:
         "p": 100.0 + timestamp,
         "s": 1,
         "t": timestamp,
+    }
+
+
+def _information_bar(bar_id: int) -> dict[str, Any]:
+    price = 100.0 + bar_id
+    return {
+        "bar_id": bar_id,
+        "open": price,
+        "high": price,
+        "low": price,
+        "close": price,
+        "volume": 10.0,
+        "cumulative_delta": 10.0,
+        "tick_count": 1,
+        "source_processor": "dynamic_volume",
+    }
+
+
+def _matrix_packet(bar: Mapping[str, Any]) -> dict[str, Any]:
+    return {
+        "bar_id": int(bar["bar_id"]),
+        "source_processor": str(bar["source_processor"]),
+        "Z_price_v2": 0.0,
     }
 
 

@@ -9,9 +9,11 @@ from __future__ import annotations
 
 from collections import deque
 from collections.abc import Iterator, Sequence as SequenceCollection
+from copy import deepcopy
 from dataclasses import dataclass
 import inspect
 from math import isfinite
+from threading import RLock
 from typing import (
     Any,
     Awaitable,
@@ -112,17 +114,19 @@ class MatrixBuilder(SequenceCollection[BinaryMatrixRow]):
         self.sink = sink
         self.max_rows = max_rows
         self._rows: deque[BinaryMatrixRow] = deque(maxlen=max_rows)
+        self._rows_lock = RLock()
         self.buckets = Z_SCORE_BUCKETS
 
     def __len__(self) -> int:
         """Return the number of retained rows, bounded by ``max_rows``."""
 
-        return len(self._rows)
+        with self._rows_lock:
+            return len(self._rows)
 
     def __iter__(self) -> Iterator[BinaryMatrixRow]:
         """Iterate over stable row copies from oldest to newest."""
 
-        return (dict(row) for row in self._rows)
+        return iter(self.snapshot())
 
     @overload
     def __getitem__(self, index: int) -> BinaryMatrixRow:
@@ -138,14 +142,16 @@ class MatrixBuilder(SequenceCollection[BinaryMatrixRow]):
     ) -> Union[BinaryMatrixRow, List[BinaryMatrixRow]]:
         """Return one row copy or a list snapshot for a bounded slice."""
 
-        if isinstance(index, slice):
-            return [dict(row) for row in list(self._rows)[index]]
-        return dict(self._rows[index])
+        with self._rows_lock:
+            if isinstance(index, slice):
+                return deepcopy(list(self._rows)[index])
+            return deepcopy(self._rows[index])
 
     def snapshot(self) -> List[BinaryMatrixRow]:
-        """Materialize the retained bounded window for batch research APIs."""
+        """Return a thread-safe deep copy of the retained matrix window."""
 
-        return list(self)
+        with self._rows_lock:
+            return deepcopy(list(self._rows))
 
     async def process_packet(self, packet: dict) -> None:
         """Discretize one unitless Z-score packet and dispatch a binary row."""
@@ -166,7 +172,8 @@ class MatrixBuilder(SequenceCollection[BinaryMatrixRow]):
             for bucket in self.buckets:
                 row[f"{key}_{bucket.name}"] = 1 if bucket.contains(z_value) else 0
 
-        self._rows.append(dict(row))
+        with self._rows_lock:
+            self._rows.append(deepcopy(row))
         await self._emit(row)
 
     @staticmethod
