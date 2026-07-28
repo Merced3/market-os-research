@@ -1,11 +1,15 @@
 from __future__ import annotations
 
+import os
 from pathlib import Path
 import sys
+from tempfile import TemporaryDirectory
 import unittest
 
 import pandas as pd
 
+
+os.environ["MARKET_OS_DISABLE_FILE_LOGGING"] = "1"
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
@@ -65,6 +69,28 @@ class SQLiteManifestAdapterTests(unittest.TestCase):
             for index_row in unique_indexes
         }
         self.assertIn(("asset", "serial_number"), indexed_columns)
+
+    def test_initialization_creates_missing_parent_directories(self) -> None:
+        with TemporaryDirectory() as temporary_directory:
+            database_path = (
+                Path(temporary_directory)
+                / "nested"
+                / "manifests"
+                / "live_alpha.db"
+            )
+            self.assertFalse(database_path.parent.exists())
+
+            adapter = SQLiteManifestAdapter(str(database_path))
+            try:
+                self.assertTrue(database_path.parent.is_dir())
+                self.assertTrue(database_path.is_file())
+                adapter.upsert_manifest("QQQ", _manifest().iloc[[0]])
+                self.assertEqual(
+                    len(adapter.get_active_patterns("QQQ")),
+                    1,
+                )
+            finally:
+                adapter.close()
 
     def test_upsert_inserts_and_queries_active_patterns_through_interface(
         self,

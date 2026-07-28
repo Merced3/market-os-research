@@ -123,11 +123,11 @@ To defend against architectural drift and provide clear context for future codeb
     - [x] **The Evaluation Heartbeat:** Engineer a synchronous coordinator inside the live stream loop that counts completed Information Bars. Every $X$ bars (e.g., every 1,000 bars), it triggers an evaluation cycle without pausing the ingestion of new live ticks.
     - [x] **Non-Blocking Snapshot Handoff:** Build a mechanism to safely pull a `.snapshot()` from the `MatrixBuilder` (avoiding thread race conditions) and execute the `pattern_miner.py` and `walk_forward_validator.py` pipelines in a background thread (`asyncio.to_thread`), returning the surviving out-of-sample `AlphaManifest` dataframe.
 
-- [ ] **Milestone 2: Institutional Memory (The Decoupled Database)**
+- [x] **Milestone 2: Institutional Memory (The Decoupled Database)**
   - **The Thesis:** The engine processes data at lightning speed. If it pauses to write its discoveries to a hard drive, the live market data will pile up and crash the system. Therefore, the engine's long-term pattern evidence must be permanently stored locally in a completely decoupled, background manner. This lightweight local memory ensures the engine never bottlenecks, while acting as an independent node that can later be synced to a central PostgreSQL brain.
   - **Tasks:**
-    - [ ] **Storage Contract Integration:** Wire up the existing `SQLiteManifestAdapter` (from `database_adapter.py`) to act as the primary local persistence layer.
-    - [ ] **Asynchronous Batch Writer:** Engineer a non-blocking background worker (e.g., an `asyncio.Queue` with `run_in_executor`) that collects the pattern outputs from the Miner and flushes them to disk safely in batches, completely insulated from the high-speed live WebSocket thread.
+    - [x] **Storage Contract Integration:** Wire up the existing `SQLiteManifestAdapter` (from `database_adapter.py`) to act as the primary local persistence layer.
+    - [x] **Asynchronous Batch Writer:** Engineer a non-blocking background worker (e.g., an `asyncio.Queue` with `run_in_executor`) that collects the pattern outputs from the Miner and flushes them to disk safely in batches, completely insulated from the high-speed live WebSocket thread.
 
 - [ ] **Milestone 3: The Headless Production Daemon**
   - **The Thesis:** The engine must run continuously on a remote server (or local machine) without human intervention. Terminal UI output (like the harness) is a bottleneck and a liability in production that steals CPU cycles from the math engine.

@@ -17,6 +17,7 @@ Usage examples:
 
     python tools/harness.py
     python tools/harness.py --mode clean --symbol QQQ
+    python tools/harness.py --mode clean --db-path data/live_alpha.db
     python tools/harness.py --mode raw --symbol SPY --provider polygon
     python tools/harness.py --mode raw --symbol SPY --provider alpaca
     python tools/harness.py --mode simulate --symbol QQQ
@@ -107,7 +108,15 @@ from data_stream import (  # noqa: E402
 from data_processors import DynamicVolumeProcessor  # noqa: E402
 from data_transformers import RollingStatisticalTransformer  # noqa: E402
 from core_shared.config import X_NUM_SAMPLES, Y_FORWARD_WINDOW  # noqa: E402
-from core_shared.system_logger import get_system_logger  # noqa: E402
+from core_shared.database_adapter import (  # noqa: E402
+    AlphaManifestRepository,
+    SQLiteManifestAdapter,
+)
+from core_shared.system_logger import (  # noqa: E402
+    DEFAULT_SYSTEM_LOG_FILE,
+    configure_system_logging,
+    get_system_logger,
+)
 from engine_research.matrix_builder import MatrixBuilder  # noqa: E402
 from engine_research.pattern_miner import FixedHorizonCalculator  # noqa: E402
 from engine_research.walk_forward_validator import (  # noqa: E402
@@ -139,6 +148,10 @@ SIMULATED_STALL_DURATION_SECONDS = 3.0
 # REST transport granularity only. Mathematical readiness terminates hydration.
 WARM_BOOT_FETCH_INCREMENT = 5_000
 HEARTBEAT_INTERVAL_BARS = 1_000
+DEFAULT_DB_PATH = "data/live_alpha.db"
+DB_WRITE_QUEUE_MAXSIZE = 2
+LIVE_TELEMETRY_LOG_PATH = DEFAULT_SYSTEM_LOG_FILE
+SIMULATION_TELEMETRY_LOG_PATH = "data/sim_telemetry.log"
 ASYNCIO_TEARDOWN_FILES = ("asyncio/sslproto.py", "asyncio/proactor_events.py")
 
 
@@ -147,6 +160,27 @@ AlphaSnapshotEvaluator = Callable[
     [Sequence[Mapping[str, object]], Sequence[Mapping[str, object]]],
     pd.DataFrame,
 ]
+ManifestWrite = tuple[str, pd.DataFrame]
+
+
+def _normalize_asset(asset: str) -> str:
+    normalized_asset = str(asset).strip().upper()
+    if not normalized_asset:
+        raise DataStreamError("asset must not be empty.")
+    return normalized_asset
+
+
+def telemetry_log_path_for_mode(mode: str) -> str:
+    """Return the isolated telemetry destination for one harness mode."""
+
+    normalized_mode = str(mode).strip().lower()
+    if normalized_mode in {"simulate", "stress_test"}:
+        return SIMULATION_TELEMETRY_LOG_PATH
+    return LIVE_TELEMETRY_LOG_PATH
+
+
+def _configure_mode_telemetry(mode: str) -> None:
+    configure_system_logging(telemetry_log_path_for_mode(mode))
 
 
 class EvaluationHeartbeat:
@@ -160,6 +194,8 @@ class EvaluationHeartbeat:
         interval_bars: int = HEARTBEAT_INTERVAL_BARS,
         max_bars: Optional[int] = None,
         system_logger: Optional[logging.Logger] = None,
+        asset: Optional[str] = None,
+        manifest_repository: Optional[AlphaManifestRepository] = None,
     ) -> None:
         if not callable(downstream):
             raise DataStreamError("downstream must be a callable bar consumer.")
@@ -179,6 +215,17 @@ class EvaluationHeartbeat:
             or bar_capacity <= 0
         ):
             raise DataStreamError("max_bars must be a positive integer.")
+        if (asset is None) != (manifest_repository is None):
+            raise DataStreamError(
+                "asset and manifest_repository must be configured together."
+            )
+        if manifest_repository is not None and not isinstance(
+            manifest_repository,
+            AlphaManifestRepository,
+        ):
+            raise DataStreamError(
+                "manifest_repository must implement AlphaManifestRepository."
+            )
 
         self.downstream = downstream
         self.matrix_builder = matrix_builder
@@ -186,6 +233,8 @@ class EvaluationHeartbeat:
         self.interval_bars = interval_bars
         self.max_bars = bar_capacity
         self.logger = system_logger or logger
+        self.asset = _normalize_asset(asset) if asset is not None else None
+        self.manifest_repository = manifest_repository
         self._bars: deque[dict[str, Any]] = deque(maxlen=bar_capacity)
         self._bars_lock = RLock()
         self._enabled = False
@@ -193,6 +242,10 @@ class EvaluationHeartbeat:
         self._evaluation_count = 0
         self._evaluation_tasks: set[asyncio.Task[pd.DataFrame]] = set()
         self._last_manifest: Optional[pd.DataFrame] = None
+        self._db_queue: asyncio.Queue[ManifestWrite] = asyncio.Queue(
+            maxsize=DB_WRITE_QUEUE_MAXSIZE
+        )
+        self._db_worker_task: Optional[asyncio.Task[None]] = None
 
     @property
     def completed_bar_count(self) -> int:
@@ -211,6 +264,7 @@ class EvaluationHeartbeat:
     def enable(self, reset_count: bool = True) -> None:
         """Enable live-bar counting without discarding rehydrated memory."""
 
+        self._start_db_worker()
         if reset_count:
             self._completed_bar_count = 0
         self._enabled = True
@@ -260,6 +314,8 @@ class EvaluationHeartbeat:
     async def shutdown(self) -> None:
         self.disable()
         await self.wait_for_idle()
+        await self._db_queue.join()
+        await self._stop_db_worker()
 
     async def _evaluate_snapshot(
         self,
@@ -284,12 +340,76 @@ class EvaluationHeartbeat:
                 len(matrix_snapshot),
                 manifest.shape,
             )
+            if (
+                not manifest.empty
+                and self.manifest_repository is not None
+                and self.asset is not None
+            ):
+                await self._db_queue.put(
+                    (self.asset, manifest.copy(deep=True))
+                )
             return manifest
         except asyncio.CancelledError:
             raise
         except Exception:
             self.logger.exception("Alpha heartbeat evaluation failed.")
             return pd.DataFrame()
+
+    def _start_db_worker(self) -> None:
+        if self.manifest_repository is None:
+            return
+        if self._db_worker_task is not None and not self._db_worker_task.done():
+            return
+
+        try:
+            event_loop = asyncio.get_running_loop()
+        except RuntimeError as exc:
+            raise DataStreamError(
+                "database writer requires an active asyncio event loop."
+            ) from exc
+
+        self._db_worker_task = event_loop.create_task(
+            self._run_db_writer(),
+            name=f"alpha-manifest-writer-{self.asset}",
+        )
+
+    async def _stop_db_worker(self) -> None:
+        worker_task = self._db_worker_task
+        if worker_task is None:
+            return
+
+        if not worker_task.done():
+            worker_task.cancel()
+        with suppress(asyncio.CancelledError):
+            await worker_task
+        self._db_worker_task = None
+
+    async def _run_db_writer(self) -> None:
+        if self.manifest_repository is None:
+            return
+
+        while True:
+            asset, manifest = await self._db_queue.get()
+            try:
+                await asyncio.to_thread(
+                    self.manifest_repository.upsert_manifest,
+                    asset,
+                    manifest,
+                )
+                self.logger.info(
+                    "Alpha manifest persisted | asset=%s | patterns=%d",
+                    asset,
+                    len(manifest),
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                self.logger.exception(
+                    "Alpha manifest persistence failed | asset=%s",
+                    asset,
+                )
+            finally:
+                self._db_queue.task_done()
 
 
 @dataclass(frozen=True)
@@ -371,6 +491,11 @@ def build_parser() -> argparse.ArgumentParser:
         help=f"Market data provider. Defaults to {DEFAULT_PROVIDER}.",
     )
     parser.add_argument(
+        "--db-path",
+        default=DEFAULT_DB_PATH,
+        help=f"Alpha manifest SQLite path. Defaults to {DEFAULT_DB_PATH}.",
+    )
+    parser.add_argument(
         "--fuzz",
         action="store_true",
         default=False,
@@ -386,6 +511,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 async def run_raw_mode(symbol: str, provider: str) -> None:
+    _configure_mode_telemetry("raw")
     provider_name = provider.lower()
     provider_cls = PROVIDER_REGISTRY.get(provider_name)
     if provider_cls is None:
@@ -413,9 +539,11 @@ async def run_clean_mode(
     live_provider: Optional[BaseTradeStreamer] = None,
     historical_client: Optional[HistoricalDataClient] = None,
     pipeline_factory: Optional[Callable[[], InformationPipeline]] = None,
+    manifest_repository: Optional[AlphaManifestRepository] = None,
     history_fetch_increment: int = WARM_BOOT_FETCH_INCREMENT,
     end_timestamp_ms: Optional[int] = None,
 ) -> None:
+    _configure_mode_telemetry("clean")
     tick_queue = TickDeque()
     stop_event = asyncio.Event()
     provider_instance = (
@@ -451,13 +579,19 @@ async def run_clean_mode(
             if end_timestamp_ms is None
             else end_timestamp_ms
         )
+        active_pipeline_factory = pipeline_factory
+        if active_pipeline_factory is None:
+            active_pipeline_factory = lambda: _build_information_pipeline(
+                asset=symbol if manifest_repository is not None else None,
+                manifest_repository=manifest_repository,
+            )
         warm_boot = await warm_boot_pipeline(
             historical_client=history_instance,
             symbol=symbol,
             live_tick_queue=tick_queue,
             end_timestamp_ms=historical_end_timestamp_ms,
             fetch_increment=history_fetch_increment,
-            pipeline_factory=pipeline_factory,
+            pipeline_factory=active_pipeline_factory,
         )
         active_pipeline = warm_boot.pipeline
         active_pipeline.enable_live_evaluations()
@@ -497,14 +631,19 @@ async def run_simulate_mode(
     provider: str,
     fuzz: bool = False,
     simulate_stall: bool = False,
+    manifest_repository: Optional[AlphaManifestRepository] = None,
 ) -> None:
+    _configure_mode_telemetry("simulate")
     del provider
 
     tick_queue = TickDeque()
     _attach_single_tick_append(tick_queue)
     stop_event = asyncio.Event()
     feed_pulse = _SimulationFeedPulse()
-    pipeline = _build_information_pipeline()
+    pipeline = _build_information_pipeline(
+        asset=symbol if manifest_repository is not None else None,
+        manifest_repository=manifest_repository,
+    )
     pipeline.enable_live_evaluations()
     processor = pipeline.tick_processor
     watchdog = _build_pipeline_watchdog(feed_pulse, processor)
@@ -551,6 +690,7 @@ async def run_simulate_mode(
 async def run_stress_test_mode(symbol: str, fuzz: bool) -> None:
     """Drive ticks through a direct pipeline without episodic research tasks."""
 
+    _configure_mode_telemetry("stress_test")
     del symbol
 
     matrix_builder = MatrixBuilder(max_rows=10_000)
@@ -583,6 +723,7 @@ async def run_stress_test_mode(symbol: str, fuzz: bool) -> None:
 async def run_switch_mode(symbol: str, provider: str) -> None:
     """Placeholder for future runtime provider switching and hotkey routing."""
 
+    _configure_mode_telemetry("switch")
     del symbol, provider
     print("Switch mode placeholder: runtime provider routing is not implemented yet.")
 
@@ -857,6 +998,8 @@ def evaluate_alpha_snapshot(
 def _build_information_pipeline(
     heartbeat_interval_bars: int = HEARTBEAT_INTERVAL_BARS,
     alpha_evaluator: AlphaSnapshotEvaluator = evaluate_alpha_snapshot,
+    asset: Optional[str] = None,
+    manifest_repository: Optional[AlphaManifestRepository] = None,
 ) -> InformationPipeline:
     matrix_builder = MatrixBuilder()
     transformer = RollingStatisticalTransformer(
@@ -868,6 +1011,8 @@ def _build_information_pipeline(
         matrix_builder=matrix_builder,
         evaluator=alpha_evaluator,
         interval_bars=heartbeat_interval_bars,
+        asset=asset,
+        manifest_repository=manifest_repository,
     )
     processor = DynamicVolumeProcessor(
         sink=evaluation_heartbeat.process_bar,
@@ -1052,17 +1197,30 @@ async def async_main(argv: Optional[list[str]] = None) -> None:
     _install_loop_exception_filter(asyncio.get_running_loop())
     load_project_env()
     args = build_parser().parse_args(argv)
+    _configure_mode_telemetry(args.mode)
     provider = (args.provider or DEFAULT_PROVIDER).strip().lower()
     symbol = args.symbol.strip().upper()
     _apply_cli_environment(symbol=symbol, provider=provider)
 
-    if args.mode == "simulate":
-        await run_simulate_mode(
-            symbol,
-            provider,
-            fuzz=args.fuzz,
-            simulate_stall=args.simulate_stall,
-        )
+    if args.mode in {"clean", "simulate"}:
+        manifest_repository = SQLiteManifestAdapter(args.db_path)
+        try:
+            if args.mode == "simulate":
+                await run_simulate_mode(
+                    symbol,
+                    provider,
+                    fuzz=args.fuzz,
+                    simulate_stall=args.simulate_stall,
+                    manifest_repository=manifest_repository,
+                )
+            else:
+                await run_clean_mode(
+                    symbol,
+                    provider,
+                    manifest_repository=manifest_repository,
+                )
+        finally:
+            await asyncio.to_thread(manifest_repository.close)
         return
     if args.mode == "stress_test":
         await run_stress_test_mode(symbol, fuzz=args.fuzz)
@@ -1070,7 +1228,6 @@ async def async_main(argv: Optional[list[str]] = None) -> None:
 
     mode_runners: dict[str, Callable[[str, str], Awaitable[None]]] = {
         "raw": run_raw_mode,
-        "clean": run_clean_mode,
         "switch": run_switch_mode,
     }
     await mode_runners[args.mode](symbol, provider)

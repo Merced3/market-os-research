@@ -4,6 +4,7 @@ import asyncio
 from contextlib import redirect_stdout
 import io
 import math
+import os
 from pathlib import Path
 import sys
 import threading
@@ -14,11 +15,17 @@ from unittest.mock import AsyncMock, patch
 import pandas as pd
 
 
+os.environ["MARKET_OS_DISABLE_FILE_LOGGING"] = "1"
+
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from data_stream import HistoricalDataClient, TickDeque  # noqa: E402
+from core_shared.database_adapter import (  # noqa: E402
+    AlphaManifestRepository,
+    SQLiteManifestAdapter,
+)
 from engine_research.matrix_builder import MatrixBuilder  # noqa: E402
 from tools import harness  # noqa: E402
 
@@ -97,13 +104,35 @@ class HarnessTests(unittest.IsolatedAsyncioTestCase):
         stall_args = harness.build_parser().parse_args(
             ["--mode", "simulate", "--simulate-stall"]
         )
+        database_args = harness.build_parser().parse_args(
+            ["--db-path", "research-alpha.db"]
+        )
 
         self.assertFalse(default_args.fuzz)
         self.assertFalse(default_args.simulate_stall)
+        self.assertEqual(default_args.db_path, harness.DEFAULT_DB_PATH)
+        self.assertEqual(default_args.db_path, "data/live_alpha.db")
         self.assertTrue(fuzz_args.fuzz)
         self.assertEqual(stress_args.mode, "stress_test")
         self.assertTrue(stress_args.fuzz)
         self.assertTrue(stall_args.simulate_stall)
+        self.assertEqual(database_args.db_path, "research-alpha.db")
+        self.assertEqual(
+            harness.telemetry_log_path_for_mode("simulate"),
+            "data/sim_telemetry.log",
+        )
+        self.assertEqual(
+            harness.telemetry_log_path_for_mode("stress_test"),
+            "data/sim_telemetry.log",
+        )
+        self.assertEqual(
+            harness.telemetry_log_path_for_mode("clean"),
+            "data/telemetry.log",
+        )
+        self.assertEqual(
+            harness.telemetry_log_path_for_mode("raw"),
+            "data/telemetry.log",
+        )
 
     def test_independent_mutations_can_poison_the_same_tick(self) -> None:
         tick = {"p": 100.0, "s": 25, "t": 1_000_000}
@@ -165,14 +194,23 @@ class HarnessTests(unittest.IsolatedAsyncioTestCase):
                     "SPY",
                     "--fuzz",
                     "--simulate-stall",
+                    "--db-path",
+                    ":memory:",
                 ]
             )
 
-        simulate_mode.assert_awaited_once_with(
-            "SPY",
-            harness.DEFAULT_PROVIDER,
-            fuzz=True,
-            simulate_stall=True,
+        simulate_mode.assert_awaited_once()
+        call = simulate_mode.await_args
+        self.assertEqual(call.args, ("SPY", harness.DEFAULT_PROVIDER))
+        self.assertTrue(call.kwargs["fuzz"])
+        self.assertTrue(call.kwargs["simulate_stall"])
+        self.assertIsInstance(
+            call.kwargs["manifest_repository"],
+            SQLiteManifestAdapter,
+        )
+        self.assertEqual(
+            call.kwargs["manifest_repository"].db_path,
+            ":memory:",
         )
 
     async def test_stress_mode_processes_mock_ticks_through_pipeline(self) -> None:
@@ -405,6 +443,118 @@ class HarnessTests(unittest.IsolatedAsyncioTestCase):
         ]
         self.assertEqual(lingering_tasks, [])
 
+    async def test_heartbeat_persists_manifest_and_stops_database_worker(
+        self,
+    ) -> None:
+        existing_tasks = set(asyncio.all_tasks())
+        adapter = SQLiteManifestAdapter(":memory:")
+        builder = MatrixBuilder(max_rows=10)
+
+        async def downstream(bar: dict[str, Any]) -> None:
+            await builder.process_packet(_matrix_packet(bar))
+
+        def evaluator(
+            bars: list[Mapping[str, object]],
+            matrix_rows: list[Mapping[str, object]],
+        ) -> pd.DataFrame:
+            del bars, matrix_rows
+            return _surviving_manifest()
+
+        heartbeat = harness.EvaluationHeartbeat(
+            downstream=downstream,
+            matrix_builder=builder,
+            evaluator=evaluator,
+            interval_bars=2,
+            asset="qqq",
+            manifest_repository=adapter,
+        )
+        persisted_patterns: list[dict] = []
+
+        try:
+            heartbeat.enable()
+            await heartbeat.process_bar(_information_bar(0))
+            await heartbeat.process_bar(_information_bar(1))
+            await asyncio.wait_for(heartbeat.shutdown(), timeout=2.0)
+            persisted_patterns = adapter.get_active_patterns("QQQ")
+        finally:
+            await asyncio.wait_for(heartbeat.shutdown(), timeout=2.0)
+            adapter.close()
+
+        self.assertEqual(len(persisted_patterns), 1)
+        self.assertEqual(
+            persisted_patterns[0]["serial_number"],
+            "SR_price__delta",
+        )
+        self.assertEqual(persisted_patterns[0]["asset"], "QQQ")
+
+        await asyncio.sleep(0)
+        lingering_tasks = [
+            task
+            for task in asyncio.all_tasks()
+            if task not in existing_tasks and not task.done()
+        ]
+        self.assertEqual(lingering_tasks, [])
+
+    async def test_database_writer_does_not_block_bar_ingestion(self) -> None:
+        existing_tasks = set(asyncio.all_tasks())
+        event_loop_thread_id = threading.get_ident()
+        repository = _BlockingManifestRepository()
+        builder = MatrixBuilder(max_rows=10)
+
+        async def downstream(bar: dict[str, Any]) -> None:
+            await builder.process_packet(_matrix_packet(bar))
+
+        def evaluator(
+            bars: list[Mapping[str, object]],
+            matrix_rows: list[Mapping[str, object]],
+        ) -> pd.DataFrame:
+            del bars, matrix_rows
+            return _surviving_manifest()
+
+        heartbeat = harness.EvaluationHeartbeat(
+            downstream=downstream,
+            matrix_builder=builder,
+            evaluator=evaluator,
+            interval_bars=1,
+            asset="QQQ",
+            manifest_repository=repository,
+        )
+        heartbeat.enable()
+
+        try:
+            await heartbeat.process_bar(_information_bar(0))
+            for _ in range(100):
+                if repository.write_started.is_set():
+                    break
+                await asyncio.sleep(0.01)
+            self.assertTrue(repository.write_started.is_set())
+
+            await asyncio.wait_for(
+                heartbeat.process_bar(_information_bar(1)),
+                timeout=0.25,
+            )
+            self.assertEqual(heartbeat.completed_bar_count, 2)
+        finally:
+            repository.release_write.set()
+            await asyncio.wait_for(heartbeat.shutdown(), timeout=2.0)
+
+        self.assertGreaterEqual(len(repository.persisted_manifests), 1)
+        self.assertTrue(repository.writer_thread_ids)
+        self.assertTrue(
+            all(
+                thread_id != event_loop_thread_id
+                for thread_id in repository.writer_thread_ids
+            )
+        )
+
+        await asyncio.sleep(0)
+        lingering_tasks = [
+            task
+            for task in asyncio.all_tasks()
+            if task not in existing_tasks and not task.done()
+        ]
+        self.assertEqual(lingering_tasks, [])
+
 
 class _CumulativeHistoricalClient(HistoricalDataClient):
     def __init__(self, ticks: list[dict[str, Any]]) -> None:
@@ -463,6 +613,28 @@ class _RecordingPipelineFactory:
         )
 
 
+class _BlockingManifestRepository(AlphaManifestRepository):
+    def __init__(self) -> None:
+        self.write_started = threading.Event()
+        self.release_write = threading.Event()
+        self.writer_thread_ids: list[int] = []
+        self.persisted_manifests: list[pd.DataFrame] = []
+
+    def _initialize_schema(self) -> None:
+        return None
+
+    def upsert_manifest(self, asset: str, manifest_df: pd.DataFrame) -> None:
+        del asset
+        self.writer_thread_ids.append(threading.get_ident())
+        self.write_started.set()
+        self.release_write.wait(timeout=2.0)
+        self.persisted_manifests.append(manifest_df.copy(deep=True))
+
+    def get_active_patterns(self, asset: str) -> list[dict]:
+        del asset
+        return []
+
+
 def _tick(timestamp: int) -> dict[str, Any]:
     return {
         "p": 100.0 + timestamp,
@@ -492,6 +664,20 @@ def _matrix_packet(bar: Mapping[str, Any]) -> dict[str, Any]:
         "source_processor": str(bar["source_processor"]),
         "Z_price_v2": 0.0,
     }
+
+
+def _surviving_manifest() -> pd.DataFrame:
+    return pd.DataFrame.from_records(
+        [
+            {
+                "serial_number": "SR_price__delta",
+                "depth": 2,
+                "oos_win_rate": 0.75,
+                "oos_net_edge": 1.5,
+                "oos_standard_error": 0.1,
+            }
+        ]
+    )
 
 
 if __name__ == "__main__":

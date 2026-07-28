@@ -24,3 +24,11 @@ Because this project relies heavily on `asyncio` event loops, tests must explici
 Tests must not rely on the global `time.time()` or global `asyncio` clocks if they are testing time-sensitive state machines (like Watchdogs or volume thresholds).
 
 * **DO** mock local `monotonic()` clocks within the specific module being tested to prevent event-loop exhaustion.
+
+## 4. Telemetry Isolation
+
+Tests must never write to production or simulation telemetry files.
+
+* Set `MARKET_OS_DISABLE_FILE_LOGGING=1` before importing application modules.
+* Centralized loggers must resolve to `logging.NullHandler` during tests.
+* Tests that explicitly verify file logging must use a temporary directory and close every handler during teardown.

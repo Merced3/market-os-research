@@ -11,6 +11,7 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from datetime import datetime, timezone
 import math
+from pathlib import Path
 import sqlite3
 from threading import RLock
 from typing import List, Optional, Tuple, Type
@@ -57,6 +58,8 @@ class SQLiteManifestAdapter(AlphaManifestRepository):
         self.db_path = db_path
         self._lock = RLock()
         self._closed = False
+        if db_path != ":memory:":
+            Path(db_path).parent.mkdir(parents=True, exist_ok=True)
         self._connection = sqlite3.connect(db_path, check_same_thread=False)
         self._connection.row_factory = sqlite3.Row
 
