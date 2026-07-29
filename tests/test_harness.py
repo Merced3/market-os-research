@@ -26,6 +26,11 @@ from core_shared.database_adapter import (  # noqa: E402
     AlphaManifestRepository,
     SQLiteManifestAdapter,
 )
+from core_shared.pipeline_factory import (  # noqa: E402
+    EvaluationHeartbeat,
+    InformationPipeline,
+    warm_boot_pipeline,
+)
 from engine_research.matrix_builder import MatrixBuilder  # noqa: E402
 from tools import harness  # noqa: E402
 
@@ -43,7 +48,7 @@ class HarnessTests(unittest.IsolatedAsyncioTestCase):
             [_tick(timestamp) for timestamp in (103, 104, 105, 106)]
         )
 
-        result = await harness.warm_boot_pipeline(
+        result = await warm_boot_pipeline(
             historical_client=historical_client,
             symbol="TEST",
             live_tick_queue=live_queue,
@@ -76,7 +81,7 @@ class HarnessTests(unittest.IsolatedAsyncioTestCase):
         )
         pipeline_factory = _RecordingPipelineFactory(ready_after_ticks=5)
 
-        result = await harness.warm_boot_pipeline(
+        result = await warm_boot_pipeline(
             historical_client=historical_client,
             symbol="TEST",
             live_tick_queue=TickDeque(),
@@ -340,7 +345,7 @@ class HarnessTests(unittest.IsolatedAsyncioTestCase):
                 )
             return pd.DataFrame()
 
-        heartbeat = harness.EvaluationHeartbeat(
+        heartbeat = EvaluationHeartbeat(
             downstream=downstream,
             matrix_builder=builder,
             evaluator=evaluator,
@@ -401,7 +406,7 @@ class HarnessTests(unittest.IsolatedAsyncioTestCase):
             release_evaluation.wait(timeout=2.0)
             return pd.DataFrame([{"serial_number": "SR_background"}])
 
-        heartbeat = harness.EvaluationHeartbeat(
+        heartbeat = EvaluationHeartbeat(
             downstream=downstream,
             matrix_builder=builder,
             evaluator=evaluator,
@@ -460,7 +465,7 @@ class HarnessTests(unittest.IsolatedAsyncioTestCase):
             del bars, matrix_rows
             return _surviving_manifest()
 
-        heartbeat = harness.EvaluationHeartbeat(
+        heartbeat = EvaluationHeartbeat(
             downstream=downstream,
             matrix_builder=builder,
             evaluator=evaluator,
@@ -511,7 +516,7 @@ class HarnessTests(unittest.IsolatedAsyncioTestCase):
             del bars, matrix_rows
             return _surviving_manifest()
 
-        heartbeat = harness.EvaluationHeartbeat(
+        heartbeat = EvaluationHeartbeat(
             downstream=downstream,
             matrix_builder=builder,
             evaluator=evaluator,
@@ -604,10 +609,10 @@ class _RecordingPipelineFactory:
         self.ready_after_ticks = ready_after_ticks
         self.processors: list[_RecordingReadyProcessor] = []
 
-    def __call__(self) -> harness.InformationPipeline:
+    def __call__(self) -> InformationPipeline:
         processor = _RecordingReadyProcessor(self.ready_after_ticks)
         self.processors.append(processor)
-        return harness.InformationPipeline(
+        return InformationPipeline(
             tick_processor=processor,
             processors=(processor,),
         )
