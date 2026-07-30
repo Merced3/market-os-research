@@ -129,15 +129,16 @@ To defend against architectural drift and provide clear context for future codeb
     - [x] **Storage Contract Integration:** Wire up the existing `SQLiteManifestAdapter` (from `database_adapter.py`) to act as the primary local persistence layer.
     - [x] **Asynchronous Batch Writer:** Engineer a non-blocking background worker (e.g., an `asyncio.Queue` with `run_in_executor`) that collects the pattern outputs from the Miner and flushes them to disk safely in batches, completely insulated from the high-speed live WebSocket thread.
 
-- [ ] **Milestone 3: The Headless Production Daemon**
+- [x] **Milestone 3: The Headless Production Daemon**
   - **The Thesis:** The engine must run continuously on a remote server (or local machine) without human intervention. Terminal UI output (like the harness) is a bottleneck and a liability in production that steals CPU cycles from the math engine.
   - **Tasks:**
     - [x] **The Daemon Script (`main.py`):** Wire the entire pipeline (Live Provider + Warm Boot + Processors + Miner + Async Database Writer) into a single, headless executable script. This script must construct the primary `asyncio` event loop and explicitly manage the Walk-Forward Heartbeat coordinator.
     - [x] **Strict Telemetry Integration:** Wire the pipeline to route all outputs through the existing `core_shared/system_logger.py`, enforcing strict file-based rotating logging for critical state shifts and suppressing all `stdout` console printing. Also included the watchdog. (`core_shared\watchdog.py`)
     - [x] **Harness Clean-up (Pipeline Extraction):** Right now, `tools/harness.py` is a "God Object" doing too much: parsing CLI arguments, mocking fake data, running the live pipeline, managing background threads, etc. Because `main.py` will require the exact same pipeline initialization, we must extract the core pipeline construction into a shared module. This "shares the load" by shrinking both scripts, enforcing DRY (Don't Repeat Yourself) principles, and guaranteeing that our offline Monte Carlo harness is stress-testing the exact same code path used in live production.
 
-- [ ] **Milestone 4: The Decoupled Observer Interface**
+- [x] **Milestone 4: The Decoupled Observer Interface**
   - **The Thesis:** The visual representation of the system must not impact its execution speed. A read-only interface provides human insight into the live edge without touching the core engine. By parameterizing the data source, this same UI can safely monitor offline Monte Carlo stress tests without risking the injection of fake simulated data into the live production database.
+  - **Bonus:** By using a `rich` Terminal UI, we can just SSH into the server, type python `tools/observer.py`, watch the edge accumulate in real-time, and close the window when you're done. Zero open ports, zero web servers, and negligible CPU footprint. Frontend doesn't matter, and it saves resources. (looks good too)
   - **Tasks:**
-    - [ ] **The Leaderboard Query:** Write a decoupled script that safely connects to the `SQLite` database in read-only mode, extracting and formatting the top permutations sorted by out-of-sample statistical significance.
-    - [ ] **The Parameterized Observer UI:** Create a simple terminal dashboard (e.g., using `rich` or `curses`) that periodically polls the database query. It must accept a target database path argument so it can instantly switch between watching live production data and offline simulation data.
+    - [x] **The Leaderboard Query:** Write a decoupled script that safely connects to the `SQLite` database in read-only mode, extracting and formatting the top permutations sorted by out-of-sample statistical significance.
+    - [x] **The Parameterized Observer UI:** Create a simple terminal dashboard (e.g., using `rich` or `curses`) that periodically polls the database query. It must accept a target database path argument so it can instantly switch between watching live production data and offline simulation data.
