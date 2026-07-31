@@ -31,8 +31,8 @@ To preserve the systematic "Why" and defend against architectural drift, the eng
 
 ### Phase 2: The Parameter Optimization Pitfall (The Chasing-Noise Defect)
 
-- **The Next Shifting Goalpost:** To fix the absolute value problem, we attempted to build a system that calculated the "best parameters" for conventional indicators over a short sampling window (e.g., dynamically hunting to see if a 9-period, 14-period, or 21-period indicator configuration worked best over the last 100 samples).
-- **The Mathematical Failure:** This was discovered to be an algorithmic form of pure curve-fitting (Data Dredging). If an engine tests enough random parameter adjustments against a short history of 100 rows, it will mathematically guarantee a "perfect" parameter setting purely by random coincidence. The optimized parameter possesses zero forward-looking predictive capability; it is merely an echo of historical noise.
+* **The Next Shifting Goalpost:** To fix the absolute value problem, we attempted to build a system that calculated the "best parameters" for conventional indicators over a short sampling window (e.g., dynamically hunting to see if a 9-period, 14-period, or 21-period indicator configuration worked best over the last 100 samples).
+* **The Mathematical Failure:** This was discovered to be an algorithmic form of pure curve-fitting (Data Dredging). If an engine tests enough random parameter adjustments against a short history of 100 rows, it will mathematically guarantee a "perfect" parameter setting purely by random coincidence. The optimized parameter possesses zero forward-looking predictive capability; it is merely an echo of historical noise.
 
 **The Pivot:** Indicators must never be treated as "magic entry lines." They must be treated as **Feature Extractors** that simplify raw price physics into mathematical transforms.
 
@@ -40,17 +40,17 @@ To preserve the systematic "Why" and defend against architectural drift, the eng
 
 ### Phase 3: Structural Decoupling (The Final Pivot)
 
-- **The Resolution:** We shifted the core framework model completely:
-  - **Old Model:** *“Find a combination of indicators matching whatever customized parameters or timeframes happen to look best in hindsight.”*
-  - **New Model:** *“Find a combination of multi-timeframe structural states using fixed, asset-agnostic statistical distances.”*
-- **The Intuition:** Indicators must never be treated as magic entry targets. They are **Feature Extractors** that simplify raw price physics into mathematical transforms. In alignment with institutional quantitative frameworks, data must be stripped of its nominal units (dollars and share counts) and converted into unitless statistical relationships (Z-scores) before any pattern recognition takes place.
+* **The Resolution:** We shifted the core framework model completely:
+  * **Old Model:** *“Find a combination of indicators matching whatever customized parameters or timeframes happen to look best in hindsight.”*
+  * **New Model:** *“Find a combination of multi-timeframe structural states using fixed, asset-agnostic statistical distances.”*
+* **The Intuition:** Indicators must never be treated as magic entry targets. They are **Feature Extractors** that simplify raw price physics into mathematical transforms. In alignment with institutional quantitative frameworks, data must be stripped of its nominal units (dollars and share counts) and converted into unitless statistical relationships (Z-scores) before any pattern recognition takes place.
 
 ### Phase 4: The Information-Space Transition (Active Core Baseline)
 
-- **The Chronological Friction:** While Phase 3 successfully introduced unitless statistical features (Z-scores), calculating them over traditional time intervals (1m, 5m, 15m OHLCV bars) created severe structural distortions. Low-activity periods produced "ghost candles" filled with empty information noise, while intense transaction bursts were artificially smeared across rigid minute boundaries. Attempting to align multiple distinct timeframes inside the binary feature matrix caused irreversible look-ahead warming bias and chronological misalignment.
-- **The Core Resolution:** The artificial construct of the human clock is permanently abandoned. The underlying coordinate system of the engine is shifted from Time-Space to **Information-Space (Volume or Dollar Bars)**, sampling data every time a fixed mass of $V$ shares trades.
-- **The Multi-Scale Paradigm:** To maintain perfect chronological synchronization across a flat feature matrix, multi-timeframe charts are completely eliminated. Structural perspective is achieved via **Information-Scale Multi-Lookbacks**—calculating unitless rolling deviations over varying bar-windows (e.g., a short 5-bar window vs. a macro 50-bar window) utilizing a single, unified vertical timeline.
-- **The Agnostic Leaderboard:** The engine remains completely blind to descriptive strategy names ("Trend" vs. "Mean Reversion"). It treats all discovered combinations as anonymous serial numbers, utilizing a continuous out-of-sample feedback loop to rank them strictly by their standard error of the mean benefit, instantly purging decaying states.
+* **The Chronological Friction:** While Phase 3 successfully introduced unitless statistical features (Z-scores), calculating them over traditional time intervals (1m, 5m, 15m OHLCV bars) created severe structural distortions. Low-activity periods produced "ghost candles" filled with empty information noise, while intense transaction bursts were artificially smeared across rigid minute boundaries. Attempting to align multiple distinct timeframes inside the binary feature matrix caused irreversible look-ahead warming bias and chronological misalignment.
+* **The Core Resolution:** The artificial construct of the human clock is permanently abandoned. The underlying coordinate system of the engine is shifted from Time-Space to **Information-Space (Volume or Dollar Bars)**, sampling data every time a fixed mass of $V$ shares trades.
+* **The Multi-Scale Paradigm:** To maintain perfect chronological synchronization across a flat feature matrix, multi-timeframe charts are completely eliminated. Structural perspective is achieved via **Information-Scale Multi-Lookbacks**—calculating unitless rolling deviations over varying bar-windows (e.g., a short 5-bar window vs. a macro 50-bar window) utilizing a single, unified vertical timeline.
+* **The Agnostic Leaderboard:** The engine remains completely blind to descriptive strategy names ("Trend" vs. "Mean Reversion"). It treats all discovered combinations as anonymous serial numbers, utilizing a continuous out-of-sample feedback loop to rank them strictly by their standard error of the mean benefit, instantly purging decaying states.
 
 ---
 
@@ -95,9 +95,9 @@ $$Z = \frac{x - \mu_{100}}{\sigma_{100}}$$
 
 Where:
 
-- $x$ = The current value of the raw metric transform calculated at horizon $H$ (e.g., `PRICE_Z_SCORE`, `BAR_RANGE_Z_SCORE`, `VELOCITY`, `LIQUIDITY_COMPRESSION`).
-- $\mu_{100}$ = The rolling mean calculated strictly across the baseline standardization lookback window dictated by `X_NUM_SAMPLES = 100`.
-- $\sigma_{100}$ = The rolling standard deviation calculated strictly across the same baseline standardization lookback window dictated by `X_NUM_SAMPLES = 100`.
+* $x$ = The current value of the raw metric transform calculated at horizon $H$ (e.g., `PRICE_Z_SCORE`, `BAR_RANGE_Z_SCORE`, `VELOCITY`, `LIQUIDITY_COMPRESSION`).
+* $\mu_{100}$ = The rolling mean calculated strictly across the baseline standardization lookback window dictated by `X_NUM_SAMPLES = 100`.
+* $\sigma_{100}$ = The rolling standard deviation calculated strictly across the same baseline standardization lookback window dictated by `X_NUM_SAMPLES = 100`.
 
 #### Critical Context & Implementation Guardrails
 
@@ -149,10 +149,10 @@ $$\binom{N}{K} = \frac{N!}{K!(N - K)!}$$
 
 Instead of forcing a rigid set of lookbacks on the engine, the columns of the matrix scale automatically based on the checklist provided in `config.py`. For example, using our standard initialization array:
 
-- **Lookback Horizons List ($H$):** Dynamic sizing via `len([5, 13, 34, 89])` = 4 Horizons
-- **Feature Transforms:** 4 (`PRICE_Z_SCORE`, `BAR_RANGE_Z_SCORE`, `VELOCITY`, `LIQUIDITY_COMPRESSION`)
-- **Z-Score Buckets:** 6
-- **Total Matrix Columns ($N$):** $4 \times 4 \times 6 = 96 \text{ binary columns}$
+* **Lookback Horizons List ($H$):** Dynamic sizing via `len([5, 13, 34, 89])` = 4 Horizons
+* **Feature Transforms:** 4 (`PRICE_Z_SCORE`, `BAR_RANGE_Z_SCORE`, `VELOCITY`, `LIQUIDITY_COMPRESSION`)
+* **Z-Score Buckets:** 6
+* **Total Matrix Columns ($N$):** $4 \times 4 \times 6 = 96 \text{ binary columns}$
 
 Evaluating all possible **3-feature combinations** ($K = 3$):
 
@@ -166,9 +166,9 @@ To eliminate data leakage, look-ahead artifacts, and training-set dredging, the 
 
 1. **The Minimum Sample Thresholding Rule:** To protect the system against the Sparsity Trap (evaluating rare patterns with insufficient data), data splits are isolated per pattern based on absolute activation counts (the number of completed volume bars where all $K$ conditions in a combination simultaneously return `True`).
 2. **The In-Sample (IS) Accumulator:** A specific combination must record a minimum threshold of 100 unique sample triggers within the sequential historical volume-bar stream before it can be considered statistically valid. Once a combination clears this 100-sample training hurdle and passes basic predictive value filters, its structural logic is graduated and serialized into an in-memory JSON manifest tracking its metadata signature:
-   - `serial_number`
-   - `features` (e.g., `["H5_PRICE_Z_SCORE_gt_2", "H50_VELOCITY_lt_neg1", "H5_LIQUIDITY_COMPRESSION_gt_1"]`)
-   - `depth` ($K=3$)
+   * `serial_number`
+   * `features` (e.g., `["H5_PRICE_Z_SCORE_gt_2", "H50_VELOCITY_lt_neg1", "H5_LIQUIDITY_COMPRESSION_gt_1"]`)
+   * `depth` ($K=3$)
 3. **The Pure Forward Guardrail:** For any graduated combination, the subsequent unseen volume-bar stream forms its strict Out-of-Sample (OOS) testing zone. The engine processes these upcoming volume blocks sequentially, utilizing the tail end of the training slice purely as a safe, non-leaking "Warm-Up Initialization" runway to stabilize moving averages and Z-scores. Combinatorial itemset mining is completely deactivated during this phase. The engine runs high-speed key-lookups checking for the absolute presence of the pre-discovered manifest serial numbers, tracking their forward variance until they record an additional 100 out-of-sample activations to confirm true structural consistency.
 
 ## 6. The Forward-Testing & Labeling Module (The Y-Axis Logic)
@@ -189,9 +189,9 @@ The moment a combinatorial pattern's condition array evaluates to `True` at a sp
 
 **Equation Definitions:**
 
-- **$P_0$ (Activation Close Price):** The anchor point. It is the closing price of the exact volume bar where your pattern evaluated to `True`.
-- **$\sigma_{100}$ (Information-Space Volatility):** The rolling standard deviation of percentage returns over the last 100 volume bars. This measures how violently the market is moving through the lens of transaction volume, not clock time.
-- **$\text{Multiplier}_{\text{upper}} / \text{Multiplier}_{\text{lower}}$:** User-defined tuning weights (e.g., `2.0`).
+* **$P_0$ (Activation Close Price):** The anchor point. It is the closing price of the exact volume bar where your pattern evaluated to `True`.
+* **$\sigma_{100}$ (Information-Space Volatility):** The rolling standard deviation of percentage returns over the last 100 volume bars. This measures how violently the market is moving through the lens of transaction volume, not clock time.
+* **$\text{Multiplier}_{\text{upper}} / \text{Multiplier}_{\text{lower}}$:** User-defined tuning weights (e.g., `2.0`).
 
 **Meaning & Benefit:** By multiplying the anchor price $P_0$ by $(1 \pm [\text{Multiplier} \times \sigma_{100}])$, the barriers become elastic bands. If the market becomes volatile, $\sigma_{100}$ expands, pushing the upper and lower barriers wide. If the market becomes calm, $\sigma_{100}$ compresses, drawing the barriers tight. This ensures your pattern's forward path is evaluated against the current structural noise level of the market.
 
@@ -201,9 +201,9 @@ The moment a combinatorial pattern's condition array evaluates to `True` at a sp
 
 The engine extracts a slice of the downstream matrix from index $t_0 + 1$ up to the boundary index $t_0 + BAR\_EXHAUST\_LIMIT$. It monitors the path of future volume bar closing prices to determine which of the three barriers was structurally breached first:
 
-- **The Positive Target Outcome ($+1$):** If the close price path touches or exceeds the Upper Barrier before hitting the lower or vertical boundaries.
-- **The Invalidation Outcome ($-1$):** If the close price path touches or falls below the Lower Barrier before hitting the upper or vertical boundaries.
-- **The Stagnant Information Outcome ($0$):** If the price path fails to breach either horizontal barrier before the forward row counter matches $t_0 + BAR\_EXHAUST\_LIMIT$. The pattern has run out of information momentum, and the label is assigned a neutral value.
+* **The Positive Target Outcome ($+1$):** If the close price path touches or exceeds the Upper Barrier before hitting the lower or vertical boundaries.
+* **The Invalidation Outcome ($-1$):** If the close price path touches or falls below the Lower Barrier before hitting the upper or vertical boundaries.
+* **The Stagnant Information Outcome ($0$):** If the price path fails to breach either horizontal barrier before the forward row counter matches $t_0 + BAR\_EXHAUST\_LIMIT$. The pattern has run out of information momentum, and the label is assigned a neutral value.
 
 #### Critical Implementation Constraints
 
@@ -212,9 +212,9 @@ The engine extracts a slice of the downstream matrix from index $t_0 + 1$ up to 
 
 The path is evaluated by monitoring future volume bar closing prices to determine which of the three barriers was structurally breached first:
 
-- **The Positive Target Outcome ($+1$):** If the close price path touches or exceeds the Upper Barrier before hitting the lower or vertical boundaries.
-- **The Invalidation Outcome ($-1$):** If the close price path touches or falls below the Lower Barrier before hitting the upper or vertical boundaries.
-- **The Stagnant Information Outcome ($0$):** If the price path fails to breach either horizontal barrier before the forward row counter matches $t_0 + BAR\_EXHAUST\_LIMIT$. The pattern has run out of information momentum, and the label is assigned a neutral value.
+* **The Positive Target Outcome ($+1$):** If the close price path touches or exceeds the Upper Barrier before hitting the lower or vertical boundaries.
+* **The Invalidation Outcome ($-1$):** If the close price path touches or falls below the Lower Barrier before hitting the upper or vertical boundaries.
+* **The Stagnant Information Outcome ($0$):** If the price path fails to breach either horizontal barrier before the forward row counter matches $t_0 + BAR\_EXHAUST\_LIMIT$. The pattern has run out of information momentum, and the label is assigned a neutral value.
 
 ### Step 3: The Variance-Driven Adaptive Filter (The Graduation Gate)
 
@@ -224,8 +224,8 @@ $$SE = \frac{\sigma}{\sqrt{N}}$$
 
 Where:
 
-- $\sigma$ = The standard deviation of the pattern's triggered historical forward returns (trade-to-trade chaos).
-- $N$ = The dynamic, real-time trigger count of that specific pattern serial number.
+* $\sigma$ = The standard deviation of the pattern's triggered historical forward returns (trade-to-trade chaos).
+* $N$ = The dynamic, real-time trigger count of that specific pattern serial number.
 
 #### Boundary Conditions & Stopping Parameters
 
@@ -246,8 +246,8 @@ For every graduated pattern serial number that has cleared the Step 3 statistica
 1. **Forward Activation Precision (Hit Rate):**
    $$\text{Precision} = \frac{\text{Count}(+1)}{\text{Count}(+1) + \text{Count}(-1)}$$
    *Note: Neutral labels ($0$) are explicitly bypassed in the denominator of this specific metric to isolate pure binary outcome directionality.*
-   - **$\text{Count}(+1)$:** The total number of times this specific pattern hit the upper barrier first.
-   - **$\text{Count}(-1)$:** The total number of times this specific pattern hit the lower barrier first.
+   * **$\text{Count}(+1)$:** The total number of times this specific pattern hit the upper barrier first.
+   * **$\text{Count}(-1)$:** The total number of times this specific pattern hit the lower barrier first.
 2. **Structural Edge Coefficient ($E$):** Measures the absolute return skew generated per activation across all resolved states, ensuring the pattern does not rely on a few outlier bars.
 3. **Forward Label Variance Stability:** Tracked via the Out-of-Sample Walk-Forward Guardrail to ensure the ratio of $+1$ to $-1$ labels does not undergo variance degradation when migrating across independent sample streams.
 

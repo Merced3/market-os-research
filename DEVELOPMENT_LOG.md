@@ -14,70 +14,96 @@ To defend against architectural drift and provide clear context for future codeb
 
 ### Phase 1: The Legacy Foundation (The Retail Blueprint) — CLOSED
 
-*This phase successfully proved the core computational viability of the matrix structures, itertools logic pipelines, and structural pattern discovery loops using legacy, clock-time retail data assumptions.*
+*This phase proved that the complete research loop could work end to end: describe a large feature universe, normalize market observations, convert them into comparable states, discover recurring combinations, and challenge those combinations on later data. It used conventional clock-time OHLCV bars and retail indicators; Phase 2 later replaced those inputs without discarding the research loop itself.*
 
-- [x] **Milestone 1:** Build the abstract configuration engine using combinatorial itertools (`config.py`).
-- [x] **Milestone 2:** Develop the math normalizer module to ingest raw OHLCV updates and calculate rolling Z-scores dynamically.
-- [x] **Milestone 3:** Create the in-memory binary matrix matrix builder (`matrix_builder.py`).
-- [x] **Milestone 4:** Integrate the Frequent Pattern calculation loop for strategy ranking (`pattern_miner.py`).
-- [x] **Milestone 5:** Implement the rolling Out-of-Sample validation guardrails and Variance-Driven Adaptive Filter (`walk_forward_validator.py`).
+- [x] **Milestone 1: Combinatorial Feature Configuration (`core_shared/config.py`)**
+  - **The Thesis:** The engine should search a declared universe of market conditions instead of relying on a person to hand-pick a favorite chart setup. A single configuration contract makes that search space visible, repeatable, and auditable.
+  - **Tasks:**
+    - [x] Defined the original clock-time feature axes—timeframes, indicators, and Z-score buckets—in one configuration module.
+    - [x] Used `itertools.product` to generate deterministic feature identifiers and matrix columns from every configured combination.
+    - [x] Centralized research constants for the rolling sample window, forward horizon, and execution-friction assumption.
+  - **Historical Note:** Phase 2 removed the `TIMEFRAMES`, `INDICATORS`, and generated `FEATURE_MANIFEST` model. The current `core_shared/config.py` configures the Information-Space pipeline instead, but the original implementation remains preserved in Git history at commit `ddeab0a`.
+
+- [x] **Milestone 2: OHLCV Normalization & Rolling Z-Scores (`core_shared/normalizer.py`, historical)**
+  - **The Thesis:** Prices, volumes, and indicators use different units, so their raw values cannot be compared fairly. Expressing each observation by how unusual it is relative to its recent history gives the discovery engine a common language.
+  - **Tasks:**
+    - [x] Built validated OHLCV normalization utilities for multiple clock-time dataframes.
+    - [x] Calculated rolling Z-scores and feature transforms for the original indicator set, including volume, EMA, RSI, ATR, MACD, and VWAP distance.
+    - [x] Preserved chronological alignment and rejected invalid or incomplete inputs before they could enter the binary matrix.
+  - **Historical Note:** `core_shared/normalizer.py` was intentionally removed during the Information-Space migration in commit `88a3e72`. Its role is now split between `data_processors.py` and `data_transformers.py`.
+
+- [x] **Milestone 3: Clock-Time Binary Matrix Builder (`engine_research/matrix_builder.py`)**
+  - **The Thesis:** The miner cannot efficiently compare an unlimited range of continuous values. Turning normalized observations into consistent true/false states creates a finite grid where many conditions can be tested together without inventing a story for each one.
+  - **Tasks:**
+    - [x] Synchronized normalized feature frames from the configured `1m`, `5m`, and `15m` timelines.
+    - [x] Bucketed each rolling Z-score into deterministic binary columns using the configured state boundaries.
+    - [x] Enforced stable column ordering, numeric validation, and removal of rows that had not completed their rolling warm-up.
+  - **Historical Note:** The file path is still active, but Phase 2 replaced the original batch `BinaryMatrixBuilder` with the streaming `MatrixBuilder` that consumes Information-Space Z-score packets.
+
+- [x] **Milestone 4: Frequent Pattern Mining & Leaderboard Ranking (`engine_research/pattern_miner.py`)**
+  - **The Thesis:** A useful market condition may only appear when several ordinary states happen together. Exhaustively testing supported combinations lets the data reveal those interactions without giving familiar indicator names special treatment.
+  - **Tasks:**
+    - [x] Enumerated feature pairs and triplets from the binary matrix in bounded chunks to control memory use.
+    - [x] Filtered combinations by minimum occurrence/support requirements before scoring their forward outcomes.
+    - [x] Assigned anonymous serial numbers and ranked eligible combinations by measured forward performance rather than strategy narratives.
+  - **Historical Note:** Phase 2 retained this combinatorial purpose but rewrote the miner around synchronized Information Bars and `bar_id` values. Phase 2's initial fixed-horizon outcomes were later extended by the `TripleBarrierCalculator`.
+
+- [x] **Milestone 5: Walk-Forward Verification & Variance Guardrails (`engine_research/walk_forward_validator.py`)**
+  - **The Thesis:** Finding a pattern in the same observations used to discover it does not prove that it can survive new conditions. The engine needs a separate later-data test and a stability requirement before a pattern deserves a place on the leaderboard.
+  - **Tasks:**
+    - [x] Split the original chronological dataset into isolated training and out-of-sample evaluation segments.
+    - [x] Applied the adaptive sample rules—minimum trigger floor, maximum trigger ceiling, and the standard-error-to-edge stability gate—to the training manifest.
+    - [x] Re-evaluated each surviving serial number on the unseen segment and reported its forward support and performance independently from training.
+  - **Historical Note:** Phase 2 rewrote this module to accept synchronized Information Bars and matrix rows instead of rebuilding clock-time features internally; the underlying train-then-test boundary remains intact.
 
 ### Phase 2: The High-Dimensional Upgrade (The Information-Space Pivot) — CLOSED
 
-*Successfully migrated the core pipeline from legacy time-series primitives to a fully asynchronous, Information-Space ingestion engine, complete with Z-Score discretization and robust error telemetry.*
+*This phase replaced the clock-time research inputs with one sequential Information-Space pipeline. Raw trades now close bars by activity, rolling transforms describe each completed bar across several information lookbacks, and every downstream component shares the same `bar_id` timeline. The Phase 1 discovery and validation loop survived, but its data contract was rebuilt.*
 
-- [x] **Milestone 5: Information-Space Core Upgrade & Vectorized Slicing**
-  - **Implemented via:** Task 1 (Agnostic Raw Stream Digestion)
-  - *Gutted raw time-bar ingestion in favor of strict volume-bar sequence arrays. Implemented an asynchronous, decoupled ingestion layer (`data_streamer.py`) utilizing a high-speed thread-safe queue to isolate live Polygon `T.<ticker>` tick delivery from multi-threaded digestion processors. Hardcoded boundary protections inside the matrix builder to prevent partial forward-testing slices on array trailing edges.*
-- [x] **Milestone 6: Triple-Barrier Path Labeling & Lockout Infrastructure**
-  - **Implemented via:** Task 2 (Rolling Z-Score Transformations)
-  - *Implemented the Step 1 and Step 2 Y-axis engine. Built the rolling $\sigma_{100}$ elastic band logic and engineered the Serial Multi-Activation Lockout Window to enforce independent outcome observations.*
-- [x] **Milestone 7: Variance-Driven Adaptive Filter Integration (`walk_forward_validator.py`)**
-  - **Implemented via:** Task 3 (State-Space Discretization & Matrix Construction)
-  - *Program the graduation incubator. Implement the mathematical stopping parameters ($HARD\_MIN\_TRIGGER\_FLOOR = 12$, $HARD\_MAX\_TRIGGER\_CEILING = 200$), define the explicit non-parametric Net Edge calculation, and enforce the $SE \le 0.20 \times |\text{Net Edge}|$ stability gate.*
-- [x] **Milestone 8: Out-of-Sample Walk-Forward Leaderboard & Guardrails**
-  - **Implemented via:** Task 4 (Combinatorial Pattern Discovery) & Task 5 (Walk-Forward Validation)
-  - *Develop the automated Phase 4 leaderboard tracking suite. Construct the automated evaluation matrix that validates graduated alpha manifest serial numbers across independent, unseen downstream blocks of the database array to filter out data-mining ghosts.*
-- [x] **Milestone 9: Microstructural Systemic Risk Mitigation Suite**
-  - **Implemented via:** Sprint C (Monte Carlo Stress-Tester)
-  - *Hardcode the `MIN_VOLATILITY_THRESHOLD` filter into `config.py` to immunize barrier scaling against sub-penny quote noise during extreme market compression, and integrate Information Density Skew tracking to penalize temporal stagnation.*
+- [x] **Milestone 1: Vendor-Neutral Trade Ingestion (`data_stream.py`, `data_providers.py`)**
+  - **The Thesis:** Research logic should not depend on one data vendor or block while waiting for the next market message. Separating the feed from the rest of the engine lets the same pipeline consume live, historical, or simulated trades without rewriting its mathematics.
+  - **Tasks:**
+    - [x] Defined a common asynchronous trade-stream contract and normalized provider payloads into a shared tick shape.
+    - [x] Added Polygon and Alpaca provider adapters while keeping authentication, subscription, and vendor-specific parsing outside the research engine.
+    - [x] Routed normalized ticks through the `TickDeque` queue abstraction and processor interface so ingestion and downstream work could advance independently; the abstraction supports an optional capacity bound, although the current live entry points do not configure one.
 
-#### Tasks For The Milestones
+- [x] **Milestone 2: Adaptive Information-Bar Construction (`data_processors.py`)**
+  - **The Thesis:** A minute can contain either a flood of trading or almost nothing, yet a clock-time candle treats both as equal observations. Closing a bar after the market supplies enough activity gives every row a more comparable amount of information.
+  - **Tasks:**
+    - [x] Replaced fixed time-bar aggregation with `DynamicVolumeProcessor`, which groups validated trades into sequential Information Bars.
+    - [x] Used rolling Welford statistics to derive the active volume threshold from the stream instead of requiring a permanently hand-tuned bar size.
+    - [x] Emitted synchronized bar records containing price movement, signed volume/imbalance, tick activity, and stable `bar_id` values for downstream joins.
 
-- [x] **Task 1: Agnostic Raw Stream Digestion (`data_stream.py`, `data_providers.py`, `data_processors.py`)**
-  - **What:** Establish parallel processing pipelines that map raw trades into self-contained Information Bars.
-  - **Shift:** Erase human-inputted boundary constants. Refactor logic to allow the internal data stream's rolling statistics to determine dynamic bar boundaries.
-- [x] **Task 2: Rolling Z-Score Transformations (`data_transformers.py`)**
-  - **What:** Construct a microstructural transformer class that consumes completed Information Bars and instantly normalizes Price Velocity, Imbalance Intensity, and Activity Density.
-  - **Shift:** Erase historical lookup arrays. Leverage pure multi-scale lookback windows to output unitless statistical z-scores ($Z \in [-4.0, +4.0]$) ready for binary discretization.
-- [x] **Task 3: State-Space Discretization & Binary Matrix Construction (`matrix_builder.py`)**
-  - **The Thesis:** Continuous statistical market states (Z-scores) cannot be combinatorially mined. They must be transformed into a finite, deterministic binary state-space. This converts unpredictable microstructural breathing patterns into a rigid digital grid, allowing the logic engine to efficiently evaluate simultaneous, invariant structural conditions.
-  - **The Shift:** Deprecate legacy time-based indicator arrays (RSI, MACD, Timeframes) and batch Pandas dataframe masking. Refactor the builder into a streaming state-machine that ingests asynchronous Z-score dictionary packets and immediately routes them through static gating buckets to construct an append-only boolean matrix.
-- [x] **Task 4: Combinatorial Pattern Discovery & Frequent Itemset Mining (`pattern_miner.py`)**
-  - **The Thesis:** Single variables rarely hold stable alpha. True market edge exists in high-dimensional microstructural interactions (e.g., Extreme Price Expansion happening simultaneously with Order-Flow Exhaustion). By exhaustively generating binary state combinations (Pairs & Triplets) and filtering them through strict probability thresholds (Support), the engine autonomously surfaces invariant structural rules without human hypothesis bias.
-  - **The Shift:** Deprecate heuristic "if-this-then-that" trading rules. Engineer a vectorized, combinatorial miner that processes the discrete binary matrix, calculates forward Information-Space outcomes (Volume-Bar returns), and ranks surviving structural combinations on a variance-adjusted leaderboard.
-- [x] **Task 5: Walk-Forward Validation & Variance Guardrails (`walk_forward_validator.py`)**
-  - **The Thesis:** Patterns discovered in-sample are mathematically guaranteed to contain overfit noise. A structural combination possesses true alpha only if its statistical significance holds across completely unseen, chronologically isolated data blocks. The system must autonomously enforce a strict variance gate ($SE \le 0.20 \times |\text{Net Edge}|$) to graduate signals from the incubator or ruthlessly discard them.
-  - **The Shift:** Deprecate static, chronological backtesting. Engineer a dynamic, out-of-sample walk-forward validator that splits the Information-Space matrix, tests the pattern miner's in-sample leaderboard against the unseen out-of-sample environment, and outputs the final, surviving Alpha Manifest.
+- [x] **Milestone 3: Multi-Scale Statistical Transformation (`data_transformers.py`)**
+  - **The Thesis:** The engine needs to recognize whether the newest bar is ordinary or extreme across both short and longer memories. Comparing each feature with its own recent history produces unitless states that remain meaningful as price level and market activity change.
+  - **Tasks:**
+    - [x] Implemented `RollingStatisticalTransformer` to consume completed Information Bars rather than raw clock-time OHLCV frames.
+    - [x] Calculated rolling Z-scores for price velocity, signed-volume imbalance, and tick activity across configurable information lookbacks.
+    - [x] Emitted a complete packet on every bar, using neutral `0.0` states while a lookback warms or has zero variance so downstream row alignment remains intact.
 
-#### Sprints For The Milestones
+- [x] **Milestone 4: Streaming State-Space Matrix (`engine_research/matrix_builder.py`, `core_shared/config.py`)**
+  - **The Thesis:** Continuous statistical readings still need a stable yes/no vocabulary before combinations can be counted. Applying the same fixed buckets to every completed packet turns a changing market into a deterministic state grid without reintroducing clock-time alignment problems.
+  - **Tasks:**
+    - [x] Replaced the legacy multi-timeframe dataframe builder with a streaming `MatrixBuilder` that accepts one Z-score packet at a time.
+    - [x] Mapped each configured Z-score key through the shared bucket definitions and generated deterministic binary feature names.
+    - [x] Preserved `bar_id` synchronization, rejected malformed or non-finite inputs, and exposed matrix rows in append order for mining and validation.
+  - **Later Evolution:** Phase 3 bounded this append-only storage with a ring buffer; the Information-Space row contract established here remains current.
 
-- [x] **Sprint A:** Advanced Y-Axis Alpha (The Adaptive Communication Layer):
-  - **Objective:** Upgrade the pattern miner's "USB Port" to calculate forward edges dynamically based on market regimes.
-  - **Action:** Implement the `TripleBarrierCalculator` inside `pattern_miner.py`. Use the asset's rolling volatility ($\sigma$) to create elastic Profit, Loss, and Time-Expiration bands, allowing the system to autonomously adapt its exit rules to changing market speeds.
-  - **Future Note:** Could implement a trailing stop plug in for the miner.
-- [x] **Sprint B:** Data Persistence & Execution Handoff
-  - **Objective:** Give the Research Engine a permanent memory to bridge the gap between historical research and live execution.
-  - **Action:** Engineer `database_adapter.py` using SQLite/PostgreSQL to permanently store out-of-sample Alpha Manifests, including their serial numbers, asset tags, and expiry dates.
-- [x] **Sprint C:** The Monte Carlo Stress-Tester (Fuzzing)
-  - **Objective:** Prove the asynchronous pipeline is bulletproof against real-world exchange failures.
-  - **Action:** Upgrade the `simulate` mode in `harness.py` to act as a Monte Carlo data poisoner—intentionally injecting flash-crashes, missing timestamps, and liquidity vacuums to stress-test the `DynamicVolumeProcessor`.
+- [x] **Milestone 5: Information-Space Pattern Discovery (`engine_research/pattern_miner.py`)**
+  - **The Thesis:** The move away from clocks only matters if pattern discovery evaluates conditions on the same information timeline. Mining synchronized pairs and triplets preserves the original unbiased search while making every activation refer to a completed, comparable market event.
+  - **Tasks:**
+    - [x] Reworked `FrequentPatternMiner` to join completed bars and binary states by `bar_id` and reject missing, duplicate, or misaligned rows.
+    - [x] Exhaustively evaluated supported feature pairs and triplets, assigned stable serial numbers, and ranked them by forward return, win rate, and support.
+    - [x] Introduced an injectable forward-outcome contract so the discovery engine would not be permanently coupled to one labeling method.
+  - **Later Evolution:** `TripleBarrierCalculator` was added after the core migration (commit `276cff3`) and now supplies volatility-scaled path labels. A trailing-stop outcome calculator remains a possible future plug-in, not a completed Phase 2 deliverable.
 
----
-
-**Trying new Format.**
-
----
+- [x] **Milestone 6: Information-Space Walk-Forward Validation (`engine_research/walk_forward_validator.py`)**
+  - **The Thesis:** Changing the input timeline does not remove overfitting. Patterns must still earn their place on earlier observations and then survive a separate, unseen sequence of completed Information Bars.
+  - **Tasks:**
+    - [x] Rebuilt the chronological train/test split around synchronized bar and matrix-row sequences rather than clock-time dataframes.
+    - [x] Preserved the adaptive graduation gate: at least 12 triggers, rejection at 200 unstable triggers, and standard error no greater than 20% of absolute net edge.
+    - [x] Evaluated trained serial numbers on the untouched downstream slice and produced an out-of-sample manifest with separate support, win-rate, and net-edge measurements.
+  - **Later Evolution:** Phase 4 connected this completed validator to an episodic live heartbeat and permanent SQLite storage; those deployment concerns were not part of the Phase 2 migration.
 
 ### Phase 3: Robustness & Microstructural Integrity — CLOSED
 
@@ -113,7 +139,7 @@ To defend against architectural drift and provide clear context for future codeb
     - [x] **Historical REST API Adapter:** Engineer a one-shot ingestion module (e.g., in `data_providers.py`) to query the broker for the exact trailing ticks/trades required to fully saturate the `RollingWelford` and `MatrixBuilder` Ring Buffers.
     - [x] **Idempotent Startup Sequence:** Modify the `harness.py` execution pipeline to run the historical REST payload through the `DynamicVolumeProcessor` at maximum CPU speed, seamlessly and automatically swapping to the live `asyncio` WebSocket stream the moment the historical timeline reaches the present millisecond.
 
-### Phase 4: Live Deployment & The Leaderboard — ACTIVE
+### Phase 4: Live Deployment & The Leaderboard — CLOSED
 
 **The Goal:** Transform the mathematically sound pipeline into a headless, continuously running production daemon that mines patterns, calculates statistical edges, and safely stores its findings into a permanent, decoupled database.
 
