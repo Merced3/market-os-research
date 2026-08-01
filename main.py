@@ -39,7 +39,7 @@ from data_stream import (
 
 
 DEFAULT_DB_PATH = "data/live_alpha.db"
-PRODUCTION_DATA_PROVIDER = "polygon"
+PRODUCTION_DATA_PROVIDER = "alpaca" # polygon, alpaca, binance, coinbase, ftx, kraken, kucoin, okx... Whatever is built into the data_providers module and configured in the environment. This is the default provider for production use.
 CONNECTION_INITIALIZATION_SECONDS = 2.0
 QUEUE_BATCH_SIZE = 256
 WATCHDOG_CHECK_INTERVAL_SECONDS = 0.5
