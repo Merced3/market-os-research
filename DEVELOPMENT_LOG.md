@@ -168,3 +168,115 @@ To defend against architectural drift and provide clear context for future codeb
   - **Tasks:**
     - [x] **The Leaderboard Query:** Write a decoupled script that safely connects to the `SQLite` database in read-only mode, extracting and formatting the top permutations sorted by out-of-sample statistical significance.
     - [x] **The Parameterized Observer UI:** Create a simple terminal dashboard (e.g., using `rich` or `curses`) that periodically polls the database query. It must accept a target database path argument so it can instantly switch between watching live production data and offline simulation data.
+
+### Phase 5: Research Integrity & Falsification — ACTIVE
+
+**The Goal:** Convert the working research pipeline into an adversarial laboratory that assumes every apparent winner may be luck. The engine may report a candidate only after its measurements are honest, the complete search has beaten a realistic null model, and the result survives costs and untouched future data. Finding no valid pattern is a successful outcome; the system must remain inactive when evidence is insufficient.
+
+- [x] **Immediate P1 Safety Repair: Lossless Bounded Live Ingestion (`data_stream.py`)**
+  - **The Thesis:** A temporary market-data burst must not consume unlimited memory, but silently throwing away unseen trades would corrupt every bar that follows. The live buffer must slow the producer when full, preserve every accepted tick in order, and expose sustained overload instead of disguising it as valid research data.
+  - **Tasks:**
+    - [x] Separate the live ingestion-buffer contract from intentionally evicting mathematical rolling windows such as `RollingWelford`.
+    - [x] Replace the live buffer's silent-eviction storage with a bounded `asyncio.Queue` and await capacity during provider ingestion.
+    - [x] Record queue-capacity and backpressure telemetry while preserving warm-boot overlap filtering, batch consumption, and clean shutdown behavior.
+    - [x] Add focused tests proving a full queue pauses ingestion, resumes in FIFO order, and loses no ticks.
+  - **Boundary:** Backpressure absorbs temporary bursts; it cannot make a permanently slower consumer sustainable. Sustained overload or a provider disconnect remains a feed-integrity failure that must stop candidate generation and trigger recovery rather than permit silent gaps.
+  - **Known Limitation:** Polygon now propagates pressure through a finite WebSocket message buffer. Alpaca's separate cross-thread message bridge remains unbounded and is tracked as `RISK-P1-003`; Alpaca sessions are not eligible for confirmatory research until that adapter is repaired and stress-tested.
+
+- [ ] **Milestone 1: The Research Constitution & Trial Accountability (`RESEARCH_VALIDATION_PROTOCOL.md`, `RESEARCH_TRIAL_LEDGER.md`)**
+  - **The Thesis:** If we change the rules after seeing a result, we can unknowingly design the test around the answer we wanted. We must write down the rules and every attempt before treating any result as evidence.
+  - **Tasks:**
+    - [x] Create the constitutional validation protocol, known-limitations backlog, and append-only research trial ledger.
+    - [ ] Classify every material assumption as **Decided**, **Hypothesized**, or **Pending Audit**, with a named acceptance or abandonment rule.
+    - [ ] Pre-register QQQ dataset boundaries, feature horizons, volume-bar construction, label rules, costs, combination depths, null method, and validation folds before the first confirmatory run.
+    - [ ] Record every horizon, threshold, feature, label, exit, dataset, and rerun as part of the searched trial family—including unsuccessful experiments.
+    - [ ] Mark all results produced before Phase 5 as exploratory and ineligible for capital allocation.
+    - [ ] Freeze a small complexity budget: pairs/triplets and one generic discovery label; defer adaptive exits and continuous-regime policies to a separately trial-counted execution study.
+
+- [ ] **Milestone 2: Dimensionally Valid Percentage-Based Triple Barrier (`engine_research/pattern_miner.py`)**
+  - **The Thesis:** A price move must mean the same thing whether QQQ trades at $400 or another asset trades at $4,000. Otherwise the engine can award wins and losses created by mismatched units instead of market behavior.
+  - **Tasks:**
+    - [ ] Calculate trailing volatility from strictly historical log or percentage returns rather than raw dollar differences.
+    - [ ] Construct proportional upper and lower barriers from the activation price and percentage-based volatility without using future rows.
+    - [ ] Define separate, semantically narrow configuration fields for feature horizons, volatility estimation, forward exhaustion, and evaluation windows.
+    - [ ] Replace the undocumented absolute volatility assumption with an explicit percentage-unit floor and a separate economic tradeability check informed by tick size, spread proxy, and round-trip costs.
+    - [ ] Define `FRICTION_COST` unambiguously as one-way or round-trip, state whether it includes spread, and prevent double counting.
+    - [ ] Prove scale invariance, trailing-edge exclusion, zero-volatility handling, and no-lookahead behavior with deterministic tests.
+
+- [ ] **Milestone 3: Honest Feature Readiness (`data_transformers.py`, `engine_research/matrix_builder.py`)**
+  - **The Thesis:** Missing history is not a normal market condition. The engine must wait for a feature to become ready instead of turning absence into a fake baseline signal.
+  - **Tasks:**
+    - [ ] Represent an unwarmed feature as unavailable with an explicit readiness mask—not as the valid Z-score `0.0`.
+    - [ ] Distinguish warm-up, zero variance, invalid input, and a genuine baseline observation in the transformer-to-matrix contract.
+    - [ ] Permit a combination only when every constituent feature is ready, and compute its support denominator from eligible observations only.
+    - [ ] Restore configurable multi-scale feature horizons without treating horizon selection as free evidence; every tested horizon set belongs in the trial ledger.
+    - [ ] Add staggered-lookback tests proving shorter ready features may proceed without allowing unavailable features to create activations.
+
+- [ ] **Milestone 4: Independent Event Boundaries (`pattern_miner.py`, `walk_forward_validator.py`)**
+  - **The Thesis:** Several snapshots of the same move are not several independent proofs. Each pattern event must resolve once, and shared future data must not leak across validation boundaries or repeated evaluation episodes.
+  - **Tasks:**
+    - [ ] Enforce a per-serial lockout from an accepted activation through its barrier-resolution or exhaustion index.
+    - [ ] Store activation and resolution identities so support counts represent resolved discrete events rather than repeated bars within one regime.
+    - [ ] Exclude unresolved trailing-edge activations until enough future bars exist; never label a partial path as neutral.
+    - [ ] Purge training activations whose label paths cross a fold boundary and embargo the following rows by at least the maximum forward horizon.
+    - [ ] Assign stable evidence-window and activation IDs so overlapping 10,000-row evaluation snapshots cannot persist the same observation as fresh independent evidence.
+    - [ ] Add adversarial tests for consecutive activations, cross-boundary paths, repeated snapshots, and serial-specific—not global—lockout behavior.
+
+- [ ] **Milestone 5: The Empirical Null Sandbox**
+  - **The Thesis:** Before trusting a winner, we need to know how impressive the luckiest useless pattern looks when no real relationship exists. The full engine must beat the statistical ghosts it creates from deliberately broken data.
+  - **Tasks:**
+    - [ ] Define a block-permutation or block-bootstrap method that preserves realistic feature autocorrelation and outcome clustering while breaking the feature-to-future relationship.
+    - [ ] Pre-register block construction, random seeds, repetitions, and summary statistics before inspecting candidate results.
+    - [ ] Run the complete feature, mining, labeling, and validation pipeline on every null dataset—not isolated textbook tests per pattern.
+    - [ ] Persist each run's search size and strongest null outcomes, including maximum edge, stability statistic, support, and any economically net-positive result.
+    - [ ] Verify with synthetic pure-noise and planted-signal fixtures that the sandbox rejects ghosts while retaining known signals at a measurable rate.
+    - [ ] Fail closed if the null calibration is incomplete, irreproducible, or based on a different pipeline version than the candidate search.
+
+- [ ] **Milestone 6: Search-Wide Multiple-Testing Graduation Gate**
+  - **The Thesis:** The more ideas the engine tries, the more convincing accidents it will find. Graduation must become harder based on the strongest accidents produced by the complete search, not a single pattern viewed alone.
+  - **Tasks:**
+    - [ ] Replace the standalone `SE <= 0.20 × |Net Edge|` claim as sufficient proof with a search-wide threshold calibrated from empirical-null maxima.
+    - [ ] Define the experiment family to include combinations, horizon sets, bucket definitions, bar thresholds, label variants, datasets, and human-requested reruns.
+    - [ ] Calibrate and report the pipeline's family-wise false-positive rate on null data; keep FDR as a future exploratory option rather than the initial graduation rule.
+    - [ ] Reassess the 12-trigger minimum and 200-trigger ceiling using null power/error simulations instead of treating them as universal truths.
+    - [ ] Require every manifest to carry the null distribution ID, search size, protocol version, code commit, and threshold it defeated.
+
+- [ ] **Milestone 7: Execution-Aware Economic Reality Gate**
+  - **The Thesis:** A correct directional guess is not necessarily a profitable trade. A candidate matters only if its expected movement survives a deliberately pessimistic estimate of the price and costs an executable order would face.
+  - **Tasks:**
+    - [ ] Define a single generic, non-optimized discovery entry/exit convention and keep execution-policy optimization outside the discovery loop.
+    - [ ] Anchor hypothetical entry to the first causally available price after an activation is known; do not assume the already-completed activation close was fillable.
+    - [ ] Apply explicitly unit-tested spread, friction, fees, slippage, and latency assumptions to both entry and exit without using unavailable quote data as if it were observed.
+    - [ ] Report net returns, turnover, exposure time, drawdown, and uncertainty in addition to barrier labels and win rate.
+    - [ ] Reject barriers and candidates whose expected movement cannot clear pessimistic round-trip costs by a pre-registered safety margin.
+    - [ ] Use cash as the primary absolute-return benchmark while also reporting return per unit of exposure and a passive QQQ reference for context.
+    - [ ] Compare against matched random entries, unconditional direction over identical holding periods, and simple pre-registered velocity/imbalance baselines so ordinary QQQ drift is not mislabeled as pattern alpha.
+    - [ ] Record the trades-only feed as a limitation; failing the sealed holdout under conservative costs triggers evaluation of quote/L2 data rather than post-hoc parameter tuning.
+
+- [ ] **Milestone 8: Purged Multi-Fold Walk-Forward Falsification**
+  - **The Thesis:** One favorable stretch can flatter a fragile pattern. A candidate must survive several later periods under rules that stay fixed before we call it repeatable.
+  - **Tasks:**
+    - [ ] Replace reliance on one train/test split with several chronological, purged, embargoed walk-forward folds.
+    - [ ] Freeze all feature, label, cost, and graduation rules before folds run; changing them starts a new ledgered experiment family.
+    - [ ] Report every fold, the worst fold, dispersion, activation coverage, and regime dependence—not only an aggregate average.
+    - [ ] Require pre-registered stability across folds and reject candidates whose result depends on one short interval or one volume-bar threshold.
+    - [ ] Keep the sealed holdout inaccessible throughout fold design and selection.
+
+- [ ] **Milestone 9: Sealed Holdout Confirmation**
+  - **The Thesis:** The final untouched period is our one honest exam. Once we inspect it and adjust the system, it becomes practice data and can no longer confirm the same thesis.
+  - **Tasks:**
+    - [ ] Quarantine an immutable QQQ holdout with exact timestamps, data hash, access record, and a code/protocol version frozen before release.
+    - [ ] Treat 30 recent trading days as a provisional duration, then require adequate independent activations and market-condition coverage before claiming the holdout has statistical power.
+    - [ ] Run the holdout once under the frozen rules and publish all candidates and aggregate results, including failures.
+    - [ ] Pre-commit the abandonment rule: if candidates that clear prior gates consistently lose after costs, reject the current trades-only QQQ thesis rather than tune on the holdout.
+    - [ ] After inspection, permanently relabel that period as ordinary research data and require a new future holdout for any changed thesis.
+
+- [ ] **Milestone 10: Forward Paper Observation & Research Handoff**
+  - **The Thesis:** Passing historical tests still does not prove that live data and fills behave as expected. Candidates must operate without real capital and without quiet retuning before they are eligible for an execution system.
+  - **Tasks:**
+    - [ ] Publish only versioned signal contracts that passed every prior Phase 5 gate; the valid empty output remains `NO_ACTION`.
+    - [ ] Run candidates in forward paper observation with shadow fills, live data-quality checks, cost telemetry, and no capital allocation.
+    - [ ] Pre-register observation duration, minimum independent events, degradation limits, and kill criteria before paper results are viewed.
+    - [ ] Prohibit quiet retuning; any rule change creates a new trial and restarts the applicable validation sequence.
+    - [ ] Keep trailing stops, pattern-disappearance exits, sizing, portfolio construction, and continuous-regime exposure in a separate future execution-engine study.
+    - [ ] Permit a future execution engine to consume a candidate only after an explicit human review of the frozen evidence package; Phase 5 itself does not authorize live trading.

@@ -20,6 +20,7 @@ from typing import (
 )
 from urllib.parse import parse_qs, quote, urlsplit
 
+from core_shared.config import POLYGON_MESSAGE_QUEUE_MAXSIZE
 from data_stream import (
     BaseTradeStreamer,
     DataStreamError,
@@ -220,7 +221,7 @@ class PolygonTradeStreamer(BaseTradeStreamer):
             self.websocket_url,
             ping_interval=20,
             ping_timeout=20,
-            max_queue=None,
+            max_queue=POLYGON_MESSAGE_QUEUE_MAXSIZE,
             open_timeout=20,
         )
 

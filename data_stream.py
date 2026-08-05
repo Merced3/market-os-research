@@ -8,7 +8,6 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 import asyncio
-from collections import deque
 from dataclasses import dataclass
 import importlib
 import inspect
@@ -19,7 +18,6 @@ from typing import (
     AsyncIterator,
     Awaitable,
     Callable,
-    Deque,
     Iterable,
     List,
     Mapping,
@@ -28,6 +26,8 @@ from typing import (
     Sequence,
     Union,
 )
+
+from core_shared.config import LIVE_TICK_QUEUE_MAXSIZE
 
 
 STANDARD_TICK_KEYS = frozenset(("p", "s", "t"))
@@ -66,6 +66,10 @@ class DataStreamError(RuntimeError):
     """Raised when the provider-agnostic ingestion layer cannot proceed."""
 
 
+class TickQueueClosedError(DataStreamError):
+    """Raised when a producer attempts to write after queue shutdown."""
+
+
 class HistoricalDataClient(ABC):
     """Provider-neutral contract for backward tick-level rehydration."""
 
@@ -96,41 +100,132 @@ class StreamStats:
     max_queue_depth: int = 0
     dropped_ticks: int = 0
     overlap_ticks_discarded: int = 0
+    backpressure_events: int = 0
+    backpressure_wait_seconds: float = 0.0
 
 
 class TickDeque:
-    """High-speed async-friendly wrapper around `collections.deque`."""
+    """Bounded FIFO live-tick queue with lossless asynchronous backpressure.
 
-    def __init__(self, maxlen: Optional[int] = None) -> None:
-        self._items: Deque[dict[str, Any]] = deque(maxlen=maxlen)
+    The historical name is retained to avoid a broad API rename during the P1
+    safety repair (reference `KNOWN_LIMITATIONS_AND_RESEARCH_BACKLOG.md` for 
+    more information). Unlike mathematical rolling deques, this queue never 
+    evicts an unprocessed tick to make room for a newer one.
+    """
+
+    def __init__(self, maxsize: int = LIVE_TICK_QUEUE_MAXSIZE) -> None:
+        if (
+            not isinstance(maxsize, int)
+            or isinstance(maxsize, bool)
+            or maxsize <= 0
+        ):
+            raise DataStreamError("maxsize must be a positive integer.")
+
+        self._items: asyncio.Queue[dict[str, Any]] = asyncio.Queue(
+            maxsize=maxsize
+        )
         self._has_items = asyncio.Event()
+        self._closed_event = asyncio.Event()
         self._closed = False
+        self._discard_through_timestamp_ms: Optional[int] = None
         self.stats = StreamStats()
 
     @property
     def closed(self) -> bool:
         return self._closed
 
-    def __len__(self) -> int:
-        return len(self._items)
+    @property
+    def maxsize(self) -> int:
+        return self._items.maxsize
 
-    def append_many(self, ticks: Iterable[Mapping[str, Any]]) -> int:
-        """Append strict `{p, s, t}` ticks without downstream business logic."""
+    def __len__(self) -> int:
+        return self._items.qsize()
+
+    async def append(self, tick: Mapping[str, Any]) -> int:
+        """Append one tick, awaiting capacity rather than dropping data."""
+
+        return await self.append_many((tick,))
+
+    async def append_many(self, ticks: Iterable[Mapping[str, Any]]) -> int:
+        """Append strict `{p, s, t}` ticks with bounded FIFO backpressure."""
 
         normalized_ticks = [normalize_trade_tick(tick) for tick in ticks]
         accepted = 0
         for tick in normalized_ticks:
-            if self._items.maxlen is not None and len(self._items) == self._items.maxlen:
-                self.stats.dropped_ticks += 1
-            self._items.append(tick)
-            accepted += 1
-
-        if accepted:
-            self.stats.accepted_ticks += accepted
-            self.stats.max_queue_depth = max(self.stats.max_queue_depth, len(self))
-            self._has_items.set()
+            if await self._enqueue_tick(tick):
+                accepted += 1
 
         return accepted
+
+    async def _enqueue_tick(self, tick: dict[str, Any]) -> bool:
+        if self._closed:
+            raise TickQueueClosedError("cannot append to a closed tick queue.")
+        if self._is_discarded_overlap(tick):
+            self.stats.overlap_ticks_discarded += 1
+            return False
+
+        try:
+            self._items.put_nowait(tick)
+        except asyncio.QueueFull:
+            self.stats.backpressure_events += 1
+            wait_started = monotonic()
+            put_task = asyncio.create_task(self._items.put(tick))
+            close_task = asyncio.create_task(self._closed_event.wait())
+            inserted = False
+            try:
+                done, _ = await asyncio.wait(
+                    (put_task, close_task),
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                if put_task in done:
+                    await put_task
+                    inserted = True
+                else:
+                    put_task.cancel()
+                    await asyncio.gather(put_task, return_exceptions=True)
+                    raise TickQueueClosedError(
+                        "tick queue closed while producer awaited capacity."
+                    )
+            except asyncio.CancelledError:
+                if put_task.done() and not put_task.cancelled():
+                    exception = put_task.exception()
+                    inserted = exception is None
+                    if inserted:
+                        self._record_accepted_tick()
+                if not put_task.done():
+                    put_task.cancel()
+                raise
+            finally:
+                self.stats.backpressure_wait_seconds += (
+                    monotonic() - wait_started
+                )
+                if not put_task.done():
+                    put_task.cancel()
+                if not close_task.done():
+                    close_task.cancel()
+                await asyncio.gather(
+                    put_task,
+                    close_task,
+                    return_exceptions=True,
+                )
+
+            if not inserted:
+                return False
+
+        self._record_accepted_tick()
+        return True
+
+    def _record_accepted_tick(self) -> None:
+        self.stats.accepted_ticks += 1
+        self.stats.max_queue_depth = max(
+            self.stats.max_queue_depth,
+            len(self),
+        )
+        self._has_items.set()
+
+    def _is_discarded_overlap(self, tick: Mapping[str, Any]) -> bool:
+        watermark = self._discard_through_timestamp_ms
+        return watermark is not None and int(tick["t"]) <= watermark
 
     async def pop_batch(self, max_items: int = 1024) -> List[dict[str, Any]]:
         """Wait for and pop up to `max_items` standardized ticks."""
@@ -138,18 +233,31 @@ class TickDeque:
         if max_items <= 0:
             raise DataStreamError("max_items must be positive.")
 
-        while not self._items:
+        while self._items.empty():
             if self._closed:
                 return []
             self._has_items.clear()
+            if not self._items.empty():
+                self._has_items.set()
+                continue
             await self._has_items.wait()
 
         batch: List[dict[str, Any]] = []
-        while self._items and len(batch) < max_items:
-            batch.append(self._items.popleft())
+        while not self._items.empty() and len(batch) < max_items:
+            try:
+                tick = self._items.get_nowait()
+            except asyncio.QueueEmpty:
+                break
+            self._items.task_done()
+            if self._is_discarded_overlap(tick):
+                self.stats.overlap_ticks_discarded += 1
+                continue
+            batch.append(tick)
 
-        if self._items:
+        if not self._items.empty():
             self._has_items.set()
+        else:
+            self._has_items.clear()
 
         return batch
 
@@ -165,19 +273,32 @@ class TickDeque:
                 "timestamp_ms must be a non-negative integer."
             )
 
-        retained_items: Deque[dict[str, Any]] = deque(
-            (
-                tick
-                for tick in self._items
-                if int(tick["t"]) > timestamp_ms
-            ),
-            maxlen=self._items.maxlen,
+        current_watermark = self._discard_through_timestamp_ms
+        self._discard_through_timestamp_ms = (
+            timestamp_ms
+            if current_watermark is None
+            else max(current_watermark, timestamp_ms)
         )
-        discarded_count = len(self._items) - len(retained_items)
-        self._items = retained_items
+
+        queued_items: List[dict[str, Any]] = []
+        while True:
+            try:
+                queued_items.append(self._items.get_nowait())
+            except asyncio.QueueEmpty:
+                break
+            self._items.task_done()
+
+        retained_items = [
+            tick
+            for tick in queued_items
+            if not self._is_discarded_overlap(tick)
+        ]
+        discarded_count = len(queued_items) - len(retained_items)
+        for tick in retained_items:
+            self._items.put_nowait(tick)
         self.stats.overlap_ticks_discarded += discarded_count
 
-        if self._items:
+        if not self._items.empty():
             self._has_items.set()
         else:
             self._has_items.clear()
@@ -185,6 +306,7 @@ class TickDeque:
 
     def close(self) -> None:
         self._closed = True
+        self._closed_event.set()
         self._has_items.set()
 
 
@@ -308,12 +430,14 @@ async def ingest_trade_stream(
             try:
                 ticks = provider.extract_trade_ticks(raw_message)
                 event_count = provider.message_event_count(raw_message)
-                accepted = tick_queue.append_many(ticks)
+                await tick_queue.append_many(ticks)
+            except TickQueueClosedError:
+                raise
             except (DataStreamError, TypeError, ValueError):
                 tick_queue.stats.parse_errors += 1
                 continue
 
-            ignored = event_count - accepted
+            ignored = event_count - len(ticks)
             if ignored > 0:
                 tick_queue.stats.ignored_events += ignored
     finally:
@@ -390,7 +514,7 @@ async def run_trade_stream_pipeline(
 ) -> StreamStats:
     """Run provider ingestion and injected processors concurrently."""
 
-    queue = tick_queue or TickDeque()
+    queue = tick_queue if tick_queue is not None else TickDeque()
     consumer_task = asyncio.create_task(
         process_queue_stub(queue, processors=processors)
     )
@@ -440,6 +564,7 @@ __all__ = [
     "TickBatch",
     "TickDeque",
     "TickProcessor",
+    "TickQueueClosedError",
     "ingest_trade_stream",
     "load_trade_streamer",
     "normalize_symbol",

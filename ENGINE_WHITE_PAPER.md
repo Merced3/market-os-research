@@ -1,5 +1,7 @@
 # Research Engine Framework
 
+> **Specification status:** This paper records the research thesis and intended mathematical contracts; it is not, by itself, evidence that every safeguard is implemented. Current deviations and future hypotheses are tracked in `KNOWN_LIMITATIONS_AND_RESEARCH_BACKLOG.md`. `RESEARCH_VALIDATION_PROTOCOL.md` is authoritative for Phase 5 evidence requirements, and current source code remains authoritative for implemented behavior.
+
 **Document Status:** Draft / Transient Blueprint
 **Author:** Merced Gonzales III
 **Target Asset:** QQQ (Extensible to high-liquidity vectors)
@@ -50,7 +52,7 @@ To preserve the systematic "Why" and defend against architectural drift, the eng
 * **The Chronological Friction:** While Phase 3 successfully introduced unitless statistical features (Z-scores), calculating them over traditional time intervals (1m, 5m, 15m OHLCV bars) created severe structural distortions. Low-activity periods produced "ghost candles" filled with empty information noise, while intense transaction bursts were artificially smeared across rigid minute boundaries. Attempting to align multiple distinct timeframes inside the binary feature matrix caused irreversible look-ahead warming bias and chronological misalignment.
 * **The Core Resolution:** The artificial construct of the human clock is permanently abandoned. The underlying coordinate system of the engine is shifted from Time-Space to **Information-Space (Volume or Dollar Bars)**, sampling data every time a fixed mass of $V$ shares trades.
 * **The Multi-Scale Paradigm:** To maintain perfect chronological synchronization across a flat feature matrix, multi-timeframe charts are completely eliminated. Structural perspective is achieved via **Information-Scale Multi-Lookbacks**—calculating unitless rolling deviations over varying bar-windows (e.g., a short 5-bar window vs. a macro 50-bar window) utilizing a single, unified vertical timeline.
-* **The Agnostic Leaderboard:** The engine remains completely blind to descriptive strategy names ("Trend" vs. "Mean Reversion"). It treats all discovered combinations as anonymous serial numbers, utilizing a continuous out-of-sample feedback loop to rank them strictly by their standard error of the mean benefit, instantly purging decaying states.
+* **The Agnostic Leaderboard:** The engine remains completely blind to descriptive strategy names ("Trend" vs. "Mean Reversion"). It treats discovered combinations as anonymous serial numbers and may remove candidates whose evidence degrades. Removal changes research status only; it is not a position exit or capital-allocation action. Phase 5 replaces standard error alone as proof with a search-wide empirical-null gate.
 
 ---
 
@@ -66,7 +68,7 @@ This creates temporary, repeating "drag" or structural bias within individual or
 
 ### B. Multi-Scale Information Over Time-Space
 
-While individual technical transforms provide weak, noisy signals when evaluated through human clocks, specific combinations of unitless statistical measurements (Pairs and Triplets) drastically maximize information content when sampled uniformly by capital throughput.
+The working hypothesis is that specific pairs and triplets of unitless measurements may contain more short-horizon forward information when sampled by market activity than individual clock-time transforms. This is an empirical claim to falsify, not an established benefit of volume-time sampling.
 
 By calculating rolling Z-score deviations across varying volume horizons (Information-Scale Multi-Lookbacks, such as a localized 5-bar window versus a structural 50-bar window), the engine captures the immediate velocity of order flow against its broader background memory. Because all features are derived from a single, un-fragmented volume stream, chronological alignment is perfectly preserved across the matrix without look-ahead or warming artifacts.
 
@@ -74,7 +76,7 @@ By calculating rolling Z-score deviations across varying volume horizons (Inform
 
 Because the market is non-stationary and highly adaptive, these micro-regimes are inherently fleeting—constantly emerging as institutional blocks enter the queues, and decaying the moment execution targets are fulfilled or arb-ed out.
 
-The system treats these environments as transient hidden states. By running an automated, continuous frequent-itemset mining loop across an out-of-sample leaderboard, the engine isolates these brief, high-probability structural anomalies, harvests the variance premium via strict Triple-Barrier brackets, and systematically purges patterns the exact moment their standard error widens.
+The system treats these environments as possible transient hidden states. It uses fixed Triple-Barrier outcomes strictly as research labels to test whether mined combinations contain forward information. It neither harvests returns, places trades, nor implements trailing-stop or continuous-regime exits; those outcomes remain unproven until Phase 5 falsification and later paper observation succeed.
 
 ## 4. The Discretization Strategy (The X-Axis Logic)
 
@@ -207,8 +209,10 @@ The engine extracts a slice of the downstream matrix from index $t_0 + 1$ up to 
 
 #### Critical Implementation Constraints
 
-1. **Array Boundary Protection:** A forward path cannot be scanned or labeled if the available index length of the data array slice is less than `BAR_EXHAUST_LIMIT`. Activations occurring within this trailing edge are placed into an un-evaluated *Pending Resolution Queue* until more data blocks stream in.
-2. **Serial Multi-Activation Lockout:** To prevent double-counting and violation of independent observation assumptions, if a pattern serial number activates multiple times in close proximity, a lockout rule is applied. Once an activation at $t_0$ is accepted, all subsequent triggers of that *same* serial number are programmatically bypassed until the path at $t_0$ has officially resolved and terminated.
+> **Phase 5 status:** These are constitutional requirements, not descriptions of the current implementation. Both controls remain open in `KNOWN_LIMITATIONS_AND_RESEARCH_BACKLOG.md`.
+
+1. **Array Boundary Protection (required):** A forward path cannot be scanned or labeled if the available index length of the data array slice is less than `BAR_EXHAUST_LIMIT`. An activation within this trailing edge must remain unresolved until enough future data exists; it cannot be converted into a neutral label from a partial slice.
+2. **Serial Multi-Activation Lockout (required):** To prevent double-counting, once an activation at $t_0$ is accepted, subsequent triggers of that same serial number must be bypassed until the event resolves. This creates non-overlapping event episodes; it does not prove that separate episodes or correlated patterns are statistically independent.
 
 The path is evaluated by monitoring future volume bar closing prices to determine which of the three barriers was structurally breached first:
 
@@ -236,7 +240,7 @@ Where:
    Where **Net Edge** is calculated as the non-parametric directional skew:
    $$\text{Net Edge} = \frac{\text{Count}(+1) - \text{Count}(-1)}{N}$$
 
-   *Statistical Proof:* This condition enforces a minimum mathematical **t-statistic threshold of $\ge 5.0$**, representing a confidence level of $99.99994\%$. This severe hurdle systematically suppresses random statistical ghosts generated by our high-dimensional combinations.
+   *Interpretation limit:* The ratio resembles an individual-pattern t-statistic only under assumptions that the current overlapping, high-dimensional search does not satisfy. It is not proof of a $99.99994\%$ confidence level and does not control search-wide false discoveries. Phase 5 retains it only as a descriptive stability statistic until the full search defeats a dependence-preserving empirical null.
 3. **The Non-Stationary Ceiling (`HARD_MAX_TRIGGER_CEILING = 200`):** If a pattern triggers over 200 times and its $SE$ still fails to stabilize, it represents a high-variance, non-stationary structural shift. The pattern is permanently discarded.
 
 ### Step 4: Pure Statistical Validation Metrics
@@ -257,21 +261,21 @@ For every graduated pattern serial number that has cleared the Step 3 statistica
 
 ## 7. The Systematic Risk Checklist (Unintended Consequences)
 
-Because the research engine operates exclusively within an information-space array using high-dimensional combinatorial mining, it is entirely insulated from traditional retail pitfalls like moving average lag or execution slippage. However, its unique abstraction layer introduces three severe systematic risks that the validator must continuously mitigate.
+Operating in Information-Space does not insulate the research engine from execution slippage, selection bias, or other empirical failure modes. Its abstraction also introduces three material risks. The sections below distinguish implemented behavior from unresolved or proposed controls; no proposed control may be described as evidence protection until it is implemented and validated.
 
 ### 1. The Multi-Testing Data Mining Mirage (The Ghost Parade)
 
 * **The Risk:** Due to the sheer scale of the combinatorial search space engineered in `config.py`, the engine evaluates thousands of unique logic hands simultaneously. Under the laws of family-wise error rate (FWER, is the probability of making at least one Type I error, *a false positive*, when conducting multiple statistical tests simultaneously), pure random noise will occasionally generate a pattern that satisfies the Variance-Driven Adaptive Filter ($SE \le 0.20 \times |\text{Net Edge}|$) by statistical coincidence.
-* **The Structural Mitigation:** The engine relies on the Out-of-Sample Walk-Forward Guardrail (Section 6, Step 4). A pattern serial number is never trusted immediately upon graduation; it is forced to preserve its exact Hit Rate precision across an entirely independent, unseen downstream slice of the volume-bar database array. If its precision degrades toward a random walk ($50\%$) out-of-sample, it is flagged as a data-mining ghost and permanently expunged from the active leaderboard.
+* **Required Mitigation (Phase 5; not yet complete):** A chronological out-of-sample guardrail remains necessary but is not sufficient after searching many correlated combinations. The complete feature, mining, labeling, and validation process must also beat a dependence-preserving empirical-null distribution of the strongest search-wide accidents, followed by purged multi-fold testing and a sealed holdout. Candidates that fail any gate are excluded from the research manifest.
 
 ### 2. Microstructural Volatility Compression Trap (The Penny Noise Vulnerability)
 
 * **The Risk:** During extended periods of extreme market compression (e.g., pre-holiday holiday tape or overnight low-activity blocks), the rolling information-space standard deviation ($\sigma_{100}$) collapses toward zero. Because the Upper and Lower Barriers are elastic expressions of $\sigma_{100}$:
    $$Upper/Lower = P_0 \times (1 \pm [Multiplier \times \sigma_{100}])$$
   An ultra-low volatility profile draws the horizontal barriers microscopic distances away from $P_0$. Under these conditions, random sub-penny bid-ask quote bouncing can breach a barrier within a few rows, assigning false $+1$ or $-1$ structural labels based on microstructural white noise.
-* **The Structural Mitigation:** A hard-coded floor must be enforced in `config.py` (`MIN_VOLATILITY_THRESHOLD`). If $\sigma_{100}$ drops below this absolute floor, the barrier calculation suspends elasticity and defaults to the floor value, ensuring that the boundaries never contract narrower than the structural asset noise floor.
+* **Required Mitigation (not implemented):** A percentage-unit volatility floor must be defined and validated before the barrier calculation can be trusted. The statistical floor must remain distinct from an economic tradeability gate based on tick size, spread proxy, and pessimistic round-trip costs; neither may be tuned on the sealed holdout.
 
-### 3. Information Density Asymmetry (The Temporal Stagnation Trap)
+### 3. Information Density Asymmetry (P3 Future Hypothesis — Not Implemented)
 
 * **The Risk:** While volume bars perfectly normalize transaction density per row, they create massive distortions in chronological time. During institutional liquidation events, 50 volume bars may execute within 60 seconds of human clock-time. Conversely, during low-liquidity periods, 50 volume bars may stretch across multiple hours. Because the forward scanning horizon is fixed strictly to a row count (`BAR_EXHAUST_LIMIT = 50`), a pattern that activates immediately prior to a low-liquidity block is structurally starved of the directional momentum required to breach a horizontal barrier, causing an artificial inflation of stagnant ($0$) labels.
-* **The Structural Mitigation:** The leaderboard engine tracks the Information Density Skew of each serialized pattern. If a pattern's historical label distribution shows a high-density cluster of neutral ($0$) outcomes tracking low-liquidity bar intervals, its alpha score is penalized. This ensures the manifest prioritizes patterns whose information horizons resolve cleanly within high-velocity order queues.
+* **Proposed Future Mitigation (not implemented):** A future, pre-registered experiment may record each Information Bar's elapsed wall-clock duration and test whether prolonged low-activity intervals systematically distort neutral outcomes. The current leaderboard does not calculate Information Density Skew and applies no density-based score penalty. Any future penalty must be trial-counted, validated against the empirical null, and confirmed without using the sealed holdout for tuning.

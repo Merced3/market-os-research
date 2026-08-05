@@ -18,8 +18,10 @@ if str(PROJECT_ROOT) not in sys.path:
 from data_processors import DynamicVolumeProcessor  # noqa: E402
 from data_stream import (  # noqa: E402
     BaseTradeStreamer,
+    DataStreamError,
     STANDARD_TICK_KEYS,
     TickDeque,
+    TickQueueClosedError,
     ingest_trade_stream,
     process_queue_stub,
 )
@@ -158,7 +160,8 @@ class DataStreamPipelineTests(unittest.IsolatedAsyncioTestCase):
         provider: BaseTradeStreamer,
         total_ticks: int,
     ) -> None:
-        tick_queue = TickDeque()
+        queue_capacity = 128
+        tick_queue = TickDeque(maxsize=queue_capacity)
         processor_started = asyncio.Event()
         release_processors = asyncio.Event()
         received_timestamps: list[int] = []
@@ -192,22 +195,141 @@ class DataStreamPipelineTests(unittest.IsolatedAsyncioTestCase):
         )
 
         await asyncio.wait_for(processor_started.wait(), timeout=1.0)
-        await asyncio.wait_for(ingestion_task, timeout=1.0)
+        await _wait_for_condition(
+            lambda: len(tick_queue) == queue_capacity,
+            timeout=1.0,
+        )
 
-        self.assertEqual(tick_queue.stats.accepted_ticks, total_ticks)
+        self.assertFalse(ingestion_task.done())
         self.assertEqual(tick_queue.stats.dropped_ticks, 0)
-        self.assertGreater(len(tick_queue), 0)
+        self.assertGreater(tick_queue.stats.backpressure_events, 0)
+        self.assertLessEqual(
+            tick_queue.stats.max_queue_depth,
+            queue_capacity,
+        )
 
         release_processors.set()
+        await asyncio.wait_for(ingestion_task, timeout=2.0)
         tick_queue.close()
         processed_count = await asyncio.wait_for(consumer_task, timeout=2.0)
 
+        self.assertEqual(tick_queue.stats.accepted_ticks, total_ticks)
         self.assertEqual(processed_count, total_ticks)
         expected_timestamps = [
             1_800_000_000_000 + tick_id for tick_id in range(total_ticks)
         ]
-        self.assertEqual(sorted(received_timestamps), expected_timestamps)
+        self.assertEqual(received_timestamps, expected_timestamps)
         self.assertEqual(emitted_bars, [])
+
+    async def test_constructor_rejects_unbounded_or_invalid_capacity(self) -> None:
+        for maxsize in (0, -1, True, 1.5, None):
+            with self.subTest(maxsize=maxsize):
+                with self.assertRaises(DataStreamError):
+                    TickDeque(maxsize=maxsize)  # type: ignore[arg-type]
+
+    async def test_invalid_batch_is_atomic(self) -> None:
+        tick_queue = TickDeque(maxsize=2)
+
+        with self.assertRaises(DataStreamError):
+            await tick_queue.append_many(
+                [
+                    {"p": 100.0, "s": 1, "t": 1},
+                    {"p": 101.0, "s": 1},
+                ]
+            )
+
+        self.assertEqual(len(tick_queue), 0)
+        self.assertEqual(tick_queue.stats.accepted_ticks, 0)
+
+    async def test_close_wakes_empty_consumer(self) -> None:
+        tick_queue = TickDeque(maxsize=1)
+        consumer = asyncio.create_task(tick_queue.pop_batch())
+        await asyncio.sleep(0)
+
+        tick_queue.close()
+
+        self.assertEqual(await asyncio.wait_for(consumer, timeout=1.0), [])
+
+    async def test_close_wakes_full_queue_producer_without_dropping(self) -> None:
+        tick_queue = TickDeque(maxsize=1)
+        first_tick = {"p": 100.0, "s": 1, "t": 1}
+        await tick_queue.append(first_tick)
+        blocked_producer = asyncio.create_task(
+            tick_queue.append({"p": 101.0, "s": 1, "t": 2})
+        )
+        await _wait_for_condition(
+            lambda: tick_queue.stats.backpressure_events == 1,
+            timeout=1.0,
+        )
+
+        tick_queue.close()
+
+        with self.assertRaises(TickQueueClosedError):
+            await asyncio.wait_for(blocked_producer, timeout=1.0)
+        self.assertEqual(await tick_queue.pop_batch(), [first_tick])
+        self.assertEqual(await tick_queue.pop_batch(), [])
+        self.assertEqual(tick_queue.stats.dropped_ticks, 0)
+
+    async def test_cancelled_backpressure_leaves_no_orphan_put(self) -> None:
+        tick_queue = TickDeque(maxsize=1)
+        first_tick = {"p": 100.0, "s": 1, "t": 1}
+        await tick_queue.append(first_tick)
+        blocked_producer = asyncio.create_task(
+            tick_queue.append({"p": 101.0, "s": 1, "t": 2})
+        )
+        await _wait_for_condition(
+            lambda: tick_queue.stats.backpressure_events == 1,
+            timeout=1.0,
+        )
+
+        blocked_producer.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await blocked_producer
+
+        self.assertEqual(await tick_queue.pop_batch(), [first_tick])
+        await asyncio.sleep(0)
+        self.assertEqual(len(tick_queue), 0)
+        self.assertEqual(tick_queue.stats.accepted_ticks, 1)
+
+    async def test_overlap_watermark_filters_queued_and_blocked_ticks(self) -> None:
+        tick_queue = TickDeque(maxsize=1)
+        await tick_queue.append({"p": 100.0, "s": 1, "t": 100})
+        blocked_batch = asyncio.create_task(
+            tick_queue.append_many(
+                [
+                    {"p": 101.0, "s": 1, "t": 101},
+                    {"p": 103.0, "s": 1, "t": 103},
+                ]
+            )
+        )
+        await _wait_for_condition(
+            lambda: tick_queue.stats.backpressure_events >= 1,
+            timeout=1.0,
+        )
+
+        self.assertEqual(tick_queue.discard_through(101), 1)
+        await asyncio.sleep(0)
+
+        # The previously blocked t=101 put may complete after the watermark;
+        # pop_batch applies the watermark again and never exposes it.
+        first_visible_batch = await tick_queue.pop_batch(max_items=1)
+        if not first_visible_batch:
+            await asyncio.sleep(0)
+            first_visible_batch = await tick_queue.pop_batch(max_items=1)
+
+        await asyncio.wait_for(blocked_batch, timeout=1.0)
+        self.assertEqual([tick["t"] for tick in first_visible_batch], [103])
+        self.assertEqual(tick_queue.stats.overlap_ticks_discarded, 2)
+        self.assertEqual(tick_queue.stats.dropped_ticks, 0)
+
+
+async def _wait_for_condition(predicate, timeout: float) -> None:
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
+    while not predicate():
+        if loop.time() >= deadline:
+            raise AssertionError("condition was not met before timeout")
+        await asyncio.sleep(0)
 
 
 def _build_generic_payloads(

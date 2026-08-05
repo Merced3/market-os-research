@@ -44,7 +44,7 @@ class HarnessTests(unittest.IsolatedAsyncioTestCase):
         )
         pipeline_factory = _RecordingPipelineFactory(ready_after_ticks=3)
         live_queue = TickDeque()
-        live_queue.append_many(
+        await live_queue.append_many(
             [_tick(timestamp) for timestamp in (103, 104, 105, 106)]
         )
 
@@ -265,9 +265,10 @@ class HarnessTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_display_queue_injects_one_math_stall_after_threshold(self) -> None:
         tick_queue = TickDeque()
-        harness._attach_single_tick_append(tick_queue)
         for index in range(4):
-            tick_queue.append({"p": 100.0 + index, "s": 10, "t": index})
+            await tick_queue.append(
+                {"p": 100.0 + index, "s": 10, "t": index}
+            )
         tick_queue.close()
 
         processor = harness._build_information_processor()

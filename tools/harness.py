@@ -334,7 +334,6 @@ async def run_simulate_mode(
     del provider
 
     tick_queue = TickDeque()
-    _attach_single_tick_append(tick_queue)
     stop_event = asyncio.Event()
     feed_pulse = _SimulationFeedPulse()
     pipeline = _build_information_pipeline(
@@ -560,7 +559,7 @@ async def _inject_simulated_ticks(
                 break
             if feed_pulse is not None:
                 feed_pulse.mark_network_read()
-            tick_queue.append(tick)
+            await tick_queue.append(tick)
             await asyncio.sleep(
                 random.uniform(
                     SIMULATION_MIN_DELAY_SECONDS,
@@ -623,16 +622,6 @@ def _apply_fuzz_mutations(tick: dict[str, Any]) -> dict[str, Any]:
         mutated["t"] = int(mutated["t"]) - (warped_seconds * 1_000)
 
     return mutated
-
-
-def _attach_single_tick_append(tick_queue: TickDeque) -> None:
-    if hasattr(tick_queue, "append"):
-        return
-
-    def append(tick: dict[str, Any]) -> int:
-        return tick_queue.append_many((tick,))
-
-    setattr(tick_queue, "append", append)
 
 
 class _SimulationFeedPulse:
