@@ -12,15 +12,15 @@ This is the consequence-ranked research and integrity backlog. It is not proof t
 
 ## P0 — Evidence-Invalidating Defects
 
-### RISK-P0-001: Dimensionally Invalid Triple-Barrier Volatility
+### RISK-P0-001: Triple-Barrier Contract Is Raw-Dollar And Diverges From Specification
 
-- **Problem:** `TripleBarrierCalculator` estimates volatility from raw `close.diff()` dollar changes and then applies that value proportionally to price.
-- **Why it matters:** The same percentage move receives different labels at different nominal price levels; current barrier outcomes are not dimensionally trustworthy.
-- **Status:** Confirmed; open. Percentage/log-return mandate adopted in the draft protocol.
-- **Evidence affected:** All current Triple-Barrier labels and statistics derived from them.
-- **Acceptance test:** Scale an identical return path by several price constants and prove labels remain identical; prove volatility uses only information available at activation.
-- **Implementation link:** Phase 5, Milestone 2; `engine_research/pattern_miner.py`.
-- **Rerun required:** Yes. Invalidate and regenerate all Triple-Barrier evidence.
+- **Problem:** `TripleBarrierCalculator` compares future dollar price changes with thresholds derived from the rolling standard deviation of dollar `close.diff()` values and emits dollar-valued outcomes. That calculation is internally dollar-versus-dollar; it does not implement the intended dimensionless proportional-barrier contract. The eventual outcome encoding is itself unresolved.
+- **Why it matters:** Outcome magnitudes and economic interpretation remain tied to nominal price units. Results cannot be treated as evidence for the intended dimensionless specification or for categorical semantics that have not been frozen.
+- **Status:** Confirmed; open. A percentage/log-return contract is adopted in principle, but its estimator and parameters remain Pending Audit. The optional calculator exists; the standard pipeline currently uses `FixedHorizonCalculator` instead.
+- **Evidence affected:** Every result produced with `TripleBarrierCalculator`. Standard-pipeline fixed-horizon output has a different, still-exploratory raw-dollar outcome contract.
+- **Acceptance test:** Freeze and implement the dimensionless barrier and outcome contracts; prove causal volatility estimation, normalized scale behavior, correct first-touch ordering, and unresolved trailing-edge handling across price-scaled fixtures.
+- **Implementation link:** Phase 5, Milestone 3; `engine_research/pattern_miner.py`.
+- **Rerun required:** Yes. Invalidate and regenerate all evidence produced under the old Triple-Barrier contract.
 
 ### RISK-P0-002: Warm-Up Zeros Masquerade As Baseline States
 
@@ -29,7 +29,7 @@ This is the consequence-ranked research and integrity backlog. It is not proof t
 - **Status:** Confirmed; open. Explicit readiness mandate adopted.
 - **Evidence affected:** Matrix rows and every pattern evaluated across transformer warm-up periods.
 - **Acceptance test:** Prove no unavailable feature can activate a bucket or enter a combination and that eligible denominators include ready observations only.
-- **Implementation link:** Phase 5, Milestone 3; `data_transformers.py`, `engine_research/matrix_builder.py`.
+- **Implementation link:** Phase 5, Milestone 2; `data_transformers.py`, `engine_research/matrix_builder.py`.
 - **Rerun required:** Yes.
 
 ### RISK-P0-003: Overlapping Activations Inflate Sample Size
@@ -51,6 +51,18 @@ This is the consequence-ranked research and integrity backlog. It is not proof t
 - **Acceptance test:** Stable activation/evidence-window IDs prevent duplicate resolved events across overlapping episodes while permitting genuinely new events.
 - **Implementation link:** Phase 5, Milestone 4; evaluation heartbeat and manifest persistence.
 - **Rerun required:** Yes for any evidence aggregated across episodes.
+
+### RISK-P0-005: Information-Bar Threshold Collapse
+
+- **Problem:** The standard pipeline constructs `DynamicVolumeProcessor` with `lookback_window=1` and `initial_volume_floor=10.0`. Once the first bar completes, the active rule becomes `rolling_volume.mean × 0.0005`; a 10-share first bar therefore sets the next threshold to 0.005 shares.
+- **Observed mechanism:** A normal subsequent trade is much larger than 0.005 shares, so it completes a bar by itself. The processor absorbs the whole trade rather than splitting at the threshold, and that overshot one-trade bar becomes the entire next rolling reference when the lookback is one.
+- **Why it matters:** The emitted sequence can behave like trade/tick bars rather than the intended comparable-activity sampling. Every downstream transform, matrix state, label, support count, split, and candidate statistic inherits that construction.
+- **Status:** Confirmed by deterministic unit and standard-pipeline integration diagnostics; open. This appended stable ID is the first causal Phase 5 research blocker despite appearing after earlier P0 entries.
+- **Evidence affected:** All production-like Information-Bar-derived evidence created with this wiring. Existing candidate rows are exploratory and cannot be interpreted as evidence for an activity-balanced representation.
+- **Acceptance test:** A separately pre-registered construction must remain positive, finite, causal, and deterministic; define whole-trade overshoot behavior; and avoid unintended sub-unit/one-trade collapse across declared fixtures. Distribution diagnostics must report threshold trajectory, volume, trades per bar, and wall-clock duration without selecting the most profitable construction.
+- **Implementation link:** `data_processors.py`, `core_shared/pipeline_factory.py`, `tests/test_data_processors.py`, `tests/test_pipeline.py`; Phase 5, Milestone 1 — Information-Bar Research Contract.
+- **Rerun required:** Yes. Invalidate and regenerate all affected downstream evidence after the bar contract changes.
+- **Pending research decision:** The replacement formula, threshold, lookback, session behavior, overshoot policy, and any permitted one-trade-bar semantics are unresolved. The Preliminary Integrity Audit deliberately selects none of them.
 
 ## P1 — System And Data Integrity
 
@@ -94,6 +106,26 @@ This is the consequence-ranked research and integrity backlog. It is not proof t
 - **Implementation link:** `core_shared/config.py`, queue/watchdog telemetry, provider integration tests.
 - **Rerun required:** Sessions breaching the integrity cutoff are invalid.
 
+### RISK-P1-005: Non-Finite Trade Sizes Pass Processor Validation
+
+- **Problem:** `_tick_size()` rejects negative values but does not reject `NaN` or positive infinity. Those values can enter `InformationBarState` even though prices already require finiteness.
+- **Why it matters:** A `NaN` volume can prevent the current bar from ever satisfying its threshold; infinity can emit a non-finite bar and poison the rolling threshold. Either path can corrupt or halt the research stream without an honest feed-integrity decision.
+- **Status:** Confirmed during the Preliminary Integrity Audit; open. Repairing validation/state semantics is a separate behavior-changing P1 task outside this audit's diagnostic scope.
+- **Evidence affected:** Any session containing a non-finite size that was accepted by the processor.
+- **Acceptance test:** Reject non-finite sizes before state mutation and prove the following valid tick resumes from unchanged state.
+- **Implementation link:** `data_processors.py`; schedule as a focused P1 integrity repair without changing the Information-Bar research rule.
+- **Rerun required:** Yes for any affected session.
+
+### RISK-P1-006: Downstream Sink Failure Can Advance And Lose A Bar
+
+- **Problem:** `DynamicVolumeProcessor.process_tick()` resets the completed bucket and updates rolling statistics before awaiting its sink. A sink exception is then caught by the broad invalid-tick handler and reported as a dropped tick even though processor state already advanced.
+- **Why it matters:** The processor can lose a completed bar while its next threshold and `bar_id` move forward, desynchronizing downstream evidence from the construction state.
+- **Status:** Confirmed by code inspection during the Preliminary Integrity Audit; open.
+- **Evidence affected:** Any session in which a processor sink failed during bar delivery.
+- **Acceptance test:** Define and test an atomic/recoverable delivery contract so a sink failure cannot masquerade as invalid input or silently create a missing bar with advanced state.
+- **Implementation link:** `data_processors.py` and focused failure-path tests; separate P1 repair.
+- **Rerun required:** Yes for sessions with an unproven delivery gap.
+
 ## P2 — Required Before Economic Claims
 
 ### RISK-P2-001: No Search-Wide Multiple-Testing Control
@@ -102,25 +134,25 @@ This is the consequence-ranked research and integrity backlog. It is not proof t
 - **Why it matters:** Large searches are expected to manufacture convincing winners from noise.
 - **Status:** Open; empirical-null maximum-statistic approach adopted in principle. FDR deferred.
 - **Acceptance test:** The production-equivalent pipeline achieves a pre-registered false-positive rate across block-permuted and pure-noise datasets.
-- **Implementation link:** Phase 5, Milestones 5 and 6.
+- **Implementation link:** Phase 5, Milestone 6.
 - **Rerun required:** Yes; all prior graduation claims are exploratory.
 
 ### RISK-P2-002: Validation Lacks Purge, Embargo, And Multiple Folds
 
-- **Problem:** A simple chronological split can share label paths across its boundary and can be flattered by one favorable period.
+- **Problem:** The standard evaluator uses one fixed 70/30 chronological row split with no purge or embargo. It can share label paths across its boundary and be flattered by one favorable period.
 - **Why it matters:** Leakage and period selection exaggerate repeatability.
 - **Status:** Open.
 - **Acceptance test:** Several chronological folds enforce purge/embargo, keep rules fixed, and publish worst-fold as well as aggregate results.
-- **Implementation link:** Phase 5, Milestones 4 and 8.
+- **Implementation link:** Phase 5, Milestones 4 and 5.
 - **Rerun required:** Yes.
 
 ### RISK-P2-003: Cost Semantics Are Ambiguous
 
-- **Problem:** `FRICTION_COST = 0.0005` does not state one-way versus round-trip treatment or whether spread, fees, slippage, and latency are included.
+- **Problem:** `FRICTION_COST = 0.0005` is defined but the standard evaluator does not apply it. It also does not state one-way versus round-trip treatment or whether spread, fees, slippage, and latency are included.
 - **Why it matters:** Costs can be omitted, double-counted, or applied in inconsistent units.
 - **Status:** Open; the user supplied a provisional pessimistic-fill intent, not a complete executable contract.
 - **Acceptance test:** Unit-tested entry/exit examples reconcile gross labels to net returns under one documented convention.
-- **Implementation link:** Phase 5, Milestones 2 and 7.
+- **Implementation link:** Phase 5, Milestones 3 and 7.
 - **Rerun required:** Yes for every economic result.
 
 ### RISK-P2-004: Sealed Holdout Power And Quarantine Are Not Finalized
@@ -136,7 +168,7 @@ This is the consequence-ranked research and integrity backlog. It is not proof t
 
 - **Problem:** Trying 10k, 50k, adaptive, or other bar thresholds and retaining whichever backtest wins adds an uncounted degree of freedom.
 - **Why it matters:** Bar construction can overfit before the pattern miner even begins.
-- **Status:** Open; selection rule pending audit.
+- **Status:** Open; selection rule pending audit. This is distinct from the confirmed current-formula failure in `RISK-P0-005`: fixing that defect does not authorize searching alternatives until one looks profitable.
 - **Acceptance test:** Pre-register one threshold/construction per confirmatory trial, include every attempted alternative in the null search family, and require robustness across a small predeclared neighboring range rather than one sharp optimum.
 - **Implementation link:** Phase 5, Milestones 1, 6, and 8.
 - **Rerun required:** Yes when threshold selection used observed outcomes.
@@ -150,12 +182,22 @@ This is the consequence-ranked research and integrity backlog. It is not proof t
 - **Implementation link:** `data_processors.py`; Phase 5, Milestones 1 and 7.
 - **Rerun required:** Yes if the signing rule or data source changes.
 
+### RISK-P2-007: Candidate Active/Inactive Semantics Are Undefined
+
+- **Problem:** Persistence can mark or upsert a discovered candidate with legacy `is_active = 1`, and rediscovery can update or reactivate it. Absence from a later exploratory manifest does not create a deactivation event; an empty manifest performs no status write.
+- **Implemented behavior:** The flag is a sticky persistence/query state. It does not mean “currently working,” economically valid, or Research-Validated. Concurrent evaluations are persisted in completion order rather than guaranteed snapshot order, so the last stored metrics do not by themselves prove recency.
+- **Why it matters:** No decay window, missing-evaluation count, statistical degradation rule, suspension threshold, deactivation event, or reactivation policy is frozen.
+- **Status:** Open. This does not block the earliest falsification work, but it must be resolved before candidate status supports forward research handoff, economic claims, or future execution use.
+- **Acceptance test:** Freeze and test explicit status transitions, evidence-window identity and ordering, degradation/suspension rules, and reactivation semantics without treating absence from one exploratory manifest as implicit evidence.
+- **Implementation link:** `core_shared/database_adapter.py`, `core_shared/pipeline_factory.py`, `tools/observer.py`; Phase 5, Milestones 8 and 10.
+- **Rerun required:** No for the earliest representation audit; yes before persisted status is interpreted longitudinally or economically.
+
 ## P3 — Future Hypotheses (Not Implemented)
 
 ### HYP-P3-001: Information Density Skew
 
 - **Problem/Hypothesis:** Long wall-clock durations per Information Bar may cause neutral outcomes to cluster during illiquid periods and may identify candidates that depend on temporal stagnation.
-- **Why it may matter:** Volume bars normalize activity per row but intentionally remove elapsed-time uniformity.
+- **Why it may matter:** Volume bars are intended to make activity per row more comparable while removing elapsed-time uniformity; the current threshold-collapse defect prevents assuming that objective is achieved.
 - **Current status:** **Not implemented. The leaderboard records no Information Density Skew score and applies no density penalty.**
 - **Evidence affected today:** None; it must not be cited as a current mitigation.
 - **Future acceptance test:** Pre-register the elapsed-time feature and any penalty, compare the unchanged baseline against the proposed model under the full empirical null and purged multi-fold protocol, and never tune it on the sealed holdout.
@@ -166,7 +208,7 @@ This is the consequence-ranked research and integrity backlog. It is not proof t
 
 - **Problem/Hypothesis:** After a candidate is independently discovered, holding exposure while a pattern remains active, exiting when it disappears, or using a trailing stop may improve execution outcomes.
 - **Why it may matter:** Persistent conditions may describe one continuous regime rather than repeated entry events.
-- **Current status:** **Not implemented. There is no execution engine. Current Triple-Barrier outcomes are fixed discrete-event research labels, not trailing stops or live trade management.**
+- **Current status:** **Not implemented. There is no execution engine. The standard pipeline currently uses fixed-horizon research labels; the optional Triple-Barrier calculator also lacks serial lockout. Neither path implements trailing stops or live trade management.**
 - **Evidence affected today:** None; these variants do not participate in discovery or leaderboard scoring.
 - **Future acceptance test:** Freeze a candidate first, pre-register a small set of execution policies, apply full costs, count every variant as a new trial, and prohibit feeding the winning exit back into the original discovery evidence.
 - **Decision link:** Separate future execution-engine study.
@@ -184,3 +226,11 @@ This is the consequence-ranked research and integrity backlog. It is not proof t
 
 - **Problem:** Deferred items in `tools/terminal_keys.txt` and minor operator ergonomics remain.
 - **Status:** Deferred; cannot displace P0–P2 validity work.
+
+### OPS-P4-003: Neutral Sampling-Row Terminology Migration
+
+- **Problem:** `Information Bar` is a legacy project term that may imply an information-equivalence or predictive property the research has not established.
+- **Current convention:** Research-facing prose should prefer `experimental sampling row`, `activity-derived sampling row`, or `volume-derived sampling row` for the current construction. Existing Python classes, schemas, APIs, database names, files, logs, and test identifiers remain unchanged.
+- **Status:** Deferred documentation/compatibility cleanup. This is not Phase 5 science and must not displace P0–P2 work.
+- **Future scope:** After the sampling contract stabilizes, evaluate one coordinated terminology migration covering `InformationBar`, `InformationPipeline`, logs, tests, and documentation, with compatibility implications made explicit.
+- **Acceptance test:** Research-facing terminology no longer attributes unvalidated properties to rows, and any runtime rename is coordinated rather than performed piecemeal.

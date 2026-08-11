@@ -344,6 +344,16 @@ class DynamicVolumeProcessor:
         return self.rolling_volume.is_ready
 
     @property
+    def active_completion_threshold(self) -> float:
+        """Expose the current bar threshold for read-only diagnostics.
+
+        This property reports the implemented threshold formula without
+        selecting, validating, or changing the Information-Bar research rule.
+        """
+
+        return self._completion_threshold
+
+    @property
     def _completion_threshold(self) -> float:
         if self.rolling_volume.count < self.lookback_window:
             return self.initial_volume_floor

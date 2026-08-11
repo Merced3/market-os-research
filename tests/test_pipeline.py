@@ -14,6 +14,7 @@ if str(PROJECT_ROOT) not in sys.path:
 
 from data_processors import DynamicVolumeProcessor  # noqa: E402
 from data_transformers import RollingStatisticalTransformer  # noqa: E402
+from core_shared.pipeline_factory import build_information_pipeline  # noqa: E402
 from engine_research.matrix_builder import MatrixBuilder  # noqa: E402
 from engine_research.pattern_miner import FixedHorizonCalculator  # noqa: E402
 from engine_research.walk_forward_validator import (  # noqa: E402
@@ -24,6 +25,39 @@ from engine_research.walk_forward_validator import (  # noqa: E402
 
 
 class InformationSpacePipelineTests(unittest.IsolatedAsyncioTestCase):
+    async def test_risk_p0_005_standard_factory_exhibits_threshold_collapse(
+        self,
+    ) -> None:
+        """Pin RISK-P0-005 to the standard production pipeline wiring."""
+
+        pipeline = build_information_pipeline()
+        processor = pipeline.tick_processor
+        self.assertIsInstance(processor, DynamicVolumeProcessor)
+        self.assertEqual(processor.lookback_window, 1)
+        self.assertEqual(processor.initial_volume_floor, 10.0)
+        self.assertEqual(processor.active_completion_threshold, 10.0)
+
+        await pipeline.process_tick({"p": 100.0, "s": 4, "t": 1})
+        self.assertEqual(
+            pipeline.evaluation_heartbeat.snapshot_bars(),
+            [],
+        )
+        await pipeline.process_tick({"p": 100.0, "s": 6, "t": 2})
+        threshold_before_second_completion = (
+            processor.active_completion_threshold
+        )
+        await pipeline.process_tick({"p": 100.1, "s": 100, "t": 3})
+
+        self.assertAlmostEqual(threshold_before_second_completion, 0.005)
+        completed_bars = pipeline.evaluation_heartbeat.snapshot_bars()
+        self.assertEqual(
+            [
+                (bar["volume"], bar["tick_count"])
+                for bar in completed_bars
+            ],
+            [(10.0, 2), (100.0, 1)],
+        )
+
     async def test_streaming_processor_transformer_matrix_path(self) -> None:
         matrix_builder = MatrixBuilder(max_rows=10)
         transformer = RollingStatisticalTransformer(

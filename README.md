@@ -1,63 +1,63 @@
-# Market OS Research Engine (Information-Space Core)
+# Market OS Research Engine
 
-An autonomous microstructural research system designed to search configured liquid markets for transient statistical candidates, challenge them with adversarial validation, and emit `NO_ACTION` when evidence is insufficient.
+Market OS is an exploratory research prototype for one controlled question: **does a small, pre-registered set of trade-derived QQQ market states contain reproducible short-horizon directional information after pessimistic execution costs?** The current system has not demonstrated tradeable alpha, and no output is authorized for capital allocation. The architecture may later be applied to another asset, but that asset must be registered and evaluated as a separate experiment; QQQ remains the first controlled target.
 
-## The Plain English Overview (No Math Required)
+The intended operating rule is simple: continuously search, distrust every apparent winner, and produce `NO_ACTION` whenever the evidence does not clear frozen statistical and economic standards.
 
-The core objective is simple: **continuously search, distrust every apparent winner, and report only candidates that survive pre-registered statistical and economic tests.** The current implementation is a research prototype; it has not yet demonstrated tradeable alpha.
+## What The Current Prototype Does
 
-Most mathematical trading frameworks fail because they get hardcoded to human calendar clocks (e.g., 1-minute or 5-minute bars). This creates severe structural distortions: high-activity institutional volume gets smeared across rigid time boundaries, while low-activity periods create empty data noise.
+The pipeline consumes standardized trade messages, groups them into one sequential activity-derived bar stream, computes rolling statistical transforms, maps those values into binary states, mines supported pairs and triplets, and ranks them with a legacy exploratory evaluator.
 
-This engine permanently abandons the human clock. It plugs directly into a raw transaction stream, counting every single trade executing on the matching engine. It aggregates transactions into a single, continuous timeline only when a precise mass of capital throughput (Volume or Dollar bar threshold) passes through the tape. This transforms chronological time into **Information-Space**.
+Activity-based sampling is a **research hypothesis under audit**, not a proven replacement for clock-time sampling. The standard pipeline currently constructs `DynamicVolumeProcessor` with a one-bar lookback and a 10-share bootstrap threshold. After a 10-share first bar, the implemented `rolling_mean × 0.0005` rule produces a 0.005-share threshold and can degenerate toward one trade per bar. Deterministic diagnostics preserve this behavior so it cannot be overlooked; no replacement formula has been selected. See `RISK-P0-005` in `KNOWN_LIMITATIONS_AND_RESEARCH_BACKLOG.md`.
 
-The engine translates this activity-balanced stream into a matrix of simple binary states (True/False switches). It evaluates combinatorial pairs and triplets as anonymous **Serial Numbers**, avoiding strategy narratives during measurement. Configurable multi-scale feature horizons are part of the Phase 5 validity work; the current pipeline must not be described as having proven that representation or an economic edge.
+`Information Bar` and related code identifiers are legacy terminology and may imply more representational content than has been demonstrated. Research prose therefore prefers **experimental sampling row**, **activity-derived row**, or **volume-derived row**. A coordinated rename of classes, APIs, schemas, files, logs, tests, and documentation is deferred until the sampling contract stabilizes.
 
-### The Candidate-Ranking Feedback Loop
+The initial feed contains trades only. It does not reveal participant identity, parent-order intent, true aggressor side, the executable spread, or order-book depth. Signed volume is a tick-rule-derived measurement hypothesis, not proof of institutional activity.
 
-The research engine periodically re-evaluates and re-orders candidate patterns. This changes research rank only; it does not allocate capital, open or close positions, or implement trailing-stop or continuous-regime exits.
+### Exploratory Candidate Ranking
 
-- When an institutional order execution concludes and the resulting queue imbalance decays, the corresponding pattern serial number falls down the leaderboard.
-- When new structural constraints emerge in the matching engine, fresh pattern combinations rise to the top.
+The running system can periodically snapshot recent bars, apply a simple chronological split, and persist rows ranked by descriptive forward-label statistics. Those rows may generate hypotheses, but they are not research-validated candidates. Database and API identifiers containing `alpha` or `AlphaManifest` are legacy schema names, not claims of demonstrated edge.
 
-Any future execution engine may consume only a separately validated, versioned signal contract. Capital allocation and position management remain outside this project.
+A change in rank means only that the legacy calculation changed. It does not identify why the market moved, allocate capital, open or close a position, or implement trailing-stop or continuous-regime exits.
 
-### Separating The Research Engine From Execution
+The persistence layer marks an inserted or rediscovered row with the legacy flag `is_active = 1`; rediscovery updates and can reactivate that row. A serial number missing from a later exploratory manifest is not deactivated. The flag therefore means neither “currently working” nor economically valid nor Research-Validated. No decay window, missing-evaluation count, degradation rule, suspension rule, or reactivation policy has been frozen; see `RISK-P2-007`.
 
-**CRITICAL SYSTEM BOUNDARY WARNING:** This project is strictly a research engine. Live execution, order routing, portfolio optimization, capital allocation, and position management belong in separately reviewed systems so operational concerns cannot silently change research evidence.
+### Research Engine / Execution Engine Boundary
 
-**This engine/project does not execute trades.**
+**This project does not execute trades.** Live order routing, sizing, portfolio allocation, and position management belong in separately reviewed systems.
 
 ```text
 market data
     ↓
-research engine
+exploratory research engine
     ↓
-validated signal contract
+future research-validated signal contract
     ↓
-execution engine
+separately reviewed execution engine
     ↓
 orders and position management
 ```
 
----
+## Current Technical Path
 
-## Technical Architecture & Blueprint
+```text
+standardized trade stream
+    → experimental volume-derived bar aggregator
+    → rolling Z-score transformer
+    → binary matrix builder
+    → pair/triplet pattern miner
+    → legacy exploratory candidate evaluator
+```
 
-This codebase isolates operational code from mathematical and theoretical definitions:
+The current implementation still has evidence-invalidating defects, including the Information-Bar threshold collapse, warm-up zeros that look like genuine baseline states, an optional raw-dollar Triple-Barrier implementation that diverges from the intended dimensionless contract, overlapping activations, repeated evidence across overlapping snapshots, a standard evaluator that does not apply costs, and no search-wide empirical-null gate. Passing engineering tests shows what the code does; it does not validate the research method.
 
-- **Theoretical Intent:** `ENGINE_WHITE_PAPER.md` describes the research model; proposed safeguards are not implementation claims.
-- **Constitutional Validation:** `RESEARCH_VALIDATION_PROTOCOL.md` defines the gates required before evidence may be called confirmatory.
-- **Known Gaps:** `KNOWN_LIMITATIONS_AND_RESEARCH_BACKLOG.md` distinguishes evidence-invalidating defects, safety work, and future hypotheses.
-- **Trial Accounting:** `RESEARCH_TRIAL_LEDGER.md` records every pre-registered research attempt, including failures.
-- **Active Configuration:** `core_shared/config.py` contains current execution constants; Phase 5 will separate feature, label, and validation horizons explicitly.
-- **Data Flow Pipeline:** `raw trade stream` $\rightarrow$ `volume-bar aggregator` $\rightarrow$ `rolling Z-score transform` $\rightarrow$ `binary matrix builder` $\rightarrow$ `frequent itemset miner` $\rightarrow$ `walk-forward validation leaderboard`.
+## Documentation Map
 
----
+- `RESEARCH_VALIDATION_PROTOCOL.md` governs what evidence would be required for a confirmatory claim once its decisions are frozen.
+- `KNOWN_LIMITATIONS_AND_RESEARCH_BACKLOG.md` is the consequence-ranked blocker list.
+- `RESEARCH_TRIAL_LEDGER.md` is append-only memory for research attempts; no Phase 5 confirmatory trial is registered yet.
+- `ENGINE_WHITE_PAPER.md` records the working thesis and intended mathematical contracts, not implementation or validation proof.
+- `DEVELOPMENT_LOG.md` records engineering history and the active Phase 5 roadmap.
+- Source code and tests are authoritative for currently implemented behavior.
 
-## Project Documentation & History
-
-For a detailed view, granular audit trail of development for the system's evolution, past sprints, milestones, and active development roadmap, please refer to the [DEVELOPMENT_LOG.md](DEVELOPMENT_LOG.md).
-
-For technical specifications, math assumptions, and research intent, see [ENGINE_WHITE_PAPER.md](ENGINE_WHITE_PAPER.md).
-
-For the Phase 5 research constitution and open risks, see [RESEARCH_VALIDATION_PROTOCOL.md](RESEARCH_VALIDATION_PROTOCOL.md) and [KNOWN_LIMITATIONS_AND_RESEARCH_BACKLOG.md](KNOWN_LIMITATIONS_AND_RESEARCH_BACKLOG.md).
+Some runtime constants live in `core_shared/config.py`; research-critical bar values are also hardcoded in `data_processors.py` and `core_shared/pipeline_factory.py`. Several scientifically important choices remain explicitly Pending Audit. The exact next Phase 5 milestone is **Milestone 1 — Information-Bar Research Contract**.

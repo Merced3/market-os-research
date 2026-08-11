@@ -1,9 +1,10 @@
 """Shared construction and lifecycle management for Market OS pipelines.
 
-This module owns the reusable Information-Space processing graph, episodic
-evaluation heartbeat, asynchronous manifest persistence, and historical warm
-boot. CLI parsing, terminal rendering, provider diagnostics, and execution
-mode loops remain outside this boundary.
+This module owns the reusable experimental bar-processing graph, episodic
+exploratory-candidate heartbeat, asynchronous manifest persistence, and
+historical warm boot. CLI parsing, terminal rendering, provider diagnostics,
+and execution mode loops remain outside this boundary. Public identifiers
+containing ``alpha`` are legacy API/schema names, not research-validity claims.
 """
 
 from __future__ import annotations
@@ -64,7 +65,7 @@ ManifestWrite = tuple[str, pd.DataFrame]
 
 
 class EvaluationHeartbeat:
-    """Count completed live bars and schedule isolated alpha evaluations."""
+    """Count completed live bars and schedule exploratory evaluations."""
 
     def __init__(
         self,
@@ -210,12 +211,13 @@ class EvaluationHeartbeat:
             )
             if not isinstance(manifest, pd.DataFrame):
                 raise DataStreamError(
-                    "alpha evaluator must return a pandas DataFrame."
+                    "exploratory candidate evaluator must return a "
+                    "pandas DataFrame."
                 )
             self._last_manifest = manifest.copy(deep=True)
             self.logger.info(
-                "Alpha heartbeat completed | bars=%d | matrix_rows=%d | "
-                "manifest_shape=%s",
+                "Exploratory candidate heartbeat completed | bars=%d | "
+                "matrix_rows=%d | manifest_shape=%s",
                 len(bars_snapshot),
                 len(matrix_snapshot),
                 manifest.shape,
@@ -232,7 +234,7 @@ class EvaluationHeartbeat:
         except asyncio.CancelledError:
             raise
         except Exception:
-            self.logger.exception("Alpha heartbeat evaluation failed.")
+            self.logger.exception("Exploratory candidate evaluation failed.")
             return pd.DataFrame()
 
     def _start_db_worker(self) -> None:
@@ -277,7 +279,8 @@ class EvaluationHeartbeat:
                     manifest,
                 )
                 self.logger.info(
-                    "Alpha manifest persisted | asset=%s | patterns=%d",
+                    "Exploratory candidate manifest persisted | asset=%s | "
+                    "patterns=%d",
                     asset,
                     len(manifest),
                 )
@@ -285,7 +288,7 @@ class EvaluationHeartbeat:
                 raise
             except Exception:
                 self.logger.exception(
-                    "Alpha manifest persistence failed | asset=%s",
+                    "Exploratory candidate manifest persistence failed | asset=%s",
                     asset,
                 )
             finally:
@@ -336,11 +339,15 @@ def evaluate_alpha_snapshot(
     bars_snapshot: Sequence[Mapping[str, object]],
     matrix_snapshot: Sequence[Mapping[str, object]],
 ) -> pd.DataFrame:
-    """Mine and validate one synchronized, immutable Information-Space window."""
+    """Mine and score one synchronized exploratory snapshot.
+
+    The fixed split, fixed-horizon labels, and legacy variance gate implemented
+    here are descriptive. They are not the Phase 5 validation protocol.
+    """
 
     if len(bars_snapshot) != len(matrix_snapshot):
         raise DataStreamError(
-            "alpha snapshots must contain the same number of bars and matrix rows."
+            "candidate snapshots must contain the same number of bars and matrix rows."
         )
     if len(bars_snapshot) < 2:
         return pd.DataFrame()
@@ -350,11 +357,11 @@ def evaluate_alpha_snapshot(
     for index, (bar, row) in enumerate(zip(bars, matrix_rows)):
         if "bar_id" not in bar or "bar_id" not in row:
             raise DataStreamError(
-                "alpha snapshot records must include bar_id."
+                "candidate snapshot records must include bar_id."
             )
         if int(bar["bar_id"]) != int(row["bar_id"]):
             raise DataStreamError(
-                f"alpha snapshot bar_id mismatch at row {index}."
+                f"candidate snapshot bar_id mismatch at row {index}."
             )
 
     split = split_walk_forward(bars, matrix_rows)
@@ -381,7 +388,11 @@ def build_information_pipeline(
     asset: Optional[str] = None,
     manifest_repository: Optional[AlphaManifestRepository] = None,
 ) -> InformationPipeline:
-    """Construct the standard streaming Information-Space processing graph."""
+    """Construct the standard exploratory processing graph.
+
+    Its current Information-Bar parameters are characterized by
+    ``RISK-P0-005`` and are not a validated sampling contract.
+    """
 
     matrix_builder = MatrixBuilder()
     transformer = RollingStatisticalTransformer(

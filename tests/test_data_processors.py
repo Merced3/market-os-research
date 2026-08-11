@@ -18,6 +18,52 @@ from data_processors import DynamicVolumeProcessor, RollingWelford  # noqa: E402
 
 
 class DataProcessorTests(unittest.IsolatedAsyncioTestCase):
+    async def test_risk_p0_005_production_threshold_collapse_is_observable(
+        self,
+    ) -> None:
+        """Characterize RISK-P0-005 without choosing a replacement bar rule."""
+
+        bars: list[dict] = []
+        processor = DynamicVolumeProcessor(
+            sink=bars,
+            lookback_window=1,
+            initial_volume_floor=10.0,
+        )
+        with self.assertRaises(AttributeError):
+            setattr(processor, "active_completion_threshold", 20.0)
+
+        threshold_before_first_completion = (
+            processor.active_completion_threshold
+        )
+        await processor.process_tick({"p": 100.0, "s": 4, "t": 1})
+
+        self.assertEqual(bars, [])
+        self.assertEqual(processor.active_completion_threshold, 10.0)
+
+        await processor.process_tick({"p": 100.0, "s": 6, "t": 2})
+
+        self.assertEqual(threshold_before_first_completion, 10.0)
+        self.assertEqual(bars[0]["volume"], 10.0)
+        self.assertEqual(bars[0]["tick_count"], 2)
+
+        threshold_before_second_completion = (
+            processor.active_completion_threshold
+        )
+        await processor.process_tick({"p": 100.1, "s": 100, "t": 3})
+
+        self.assertAlmostEqual(threshold_before_second_completion, 0.005)
+        self.assertEqual(bars[1]["volume"], 100.0)
+        self.assertEqual(bars[1]["tick_count"], 1)
+
+        threshold_before_third_completion = (
+            processor.active_completion_threshold
+        )
+        await processor.process_tick({"p": 100.2, "s": 25, "t": 4})
+
+        self.assertAlmostEqual(threshold_before_third_completion, 0.05)
+        self.assertEqual(bars[2]["volume"], 25.0)
+        self.assertEqual(bars[2]["tick_count"], 1)
+
     async def test_dynamic_volume_bootstrap_uses_initial_floor(self) -> None:
         bars: list[dict] = []
         processor = DynamicVolumeProcessor(

@@ -1,9 +1,11 @@
-"""Read-only live observer for Market OS alpha manifests.
+"""Read-only observer for Market OS exploratory candidate manifests.
 
 This utility is intentionally isolated from the ingestion and research
-pipelines. It periodically opens the configured SQLite manifest database in
-strict read-only mode, ranks active patterns by out-of-sample stability, and
-renders the latest results without sharing runtime state with the engine.
+pipelines. It periodically opens the configured legacy SQLite manifest database
+in strict read-only mode, ranks candidate rows by descriptive legacy metrics,
+and renders them without sharing runtime state with the engine. Database names
+containing ``alpha`` are retained for schema compatibility and do not mean the
+rows are research-validated.
 
 Usage:
 
@@ -111,7 +113,7 @@ def build_manifest_table(
     """Build the current ranked manifest table."""
 
     table = Table(
-        title="Market OS Active Alpha Manifest",
+        title="Market OS Active Exploratory Candidates",
         caption=(
             f"Read-only source: {_display_path(db_path)} | "
             f"Last refresh: {_current_local_time()}"
@@ -124,9 +126,9 @@ def build_manifest_table(
     table.add_column("#", justify="right", width=3, no_wrap=True)
     table.add_column("Asset", width=8, no_wrap=True)
     table.add_column("Serial Number", ratio=3, overflow="fold")
-    table.add_column("Win Rate", justify="right", width=10, no_wrap=True)
-    table.add_column("Net Edge", justify="right", width=12, no_wrap=True)
-    table.add_column("Standard Error", justify="right", width=15, no_wrap=True)
+    table.add_column("Label Hit Rate", justify="right", width=14, no_wrap=True)
+    table.add_column("Mean Outcome", justify="right", width=12, no_wrap=True)
+    table.add_column("Descriptive SE", justify="right", width=15, no_wrap=True)
     table.add_column("Discovered At", width=25, overflow="ellipsis")
 
     for rank, row in enumerate(rows, start=1):
@@ -200,7 +202,9 @@ def build_parser() -> argparse.ArgumentParser:
     """Build the observer command-line interface."""
 
     parser = argparse.ArgumentParser(
-        description="Monitor Market OS alpha manifests in read-only mode."
+        description=(
+            "Monitor exploratory Market OS candidate manifests in read-only mode."
+        )
     )
     parser.add_argument(
         "--db-path",
@@ -247,7 +251,7 @@ def _build_status_panel(
     )
     return Panel(
         content,
-        title="Market OS Alpha Observer",
+        title="Market OS Exploratory Candidate Observer",
         border_style=style,
         padding=(1, 2),
     )
