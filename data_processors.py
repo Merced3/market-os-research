@@ -44,6 +44,11 @@ BarSink = Union[
     Callable[[InformationBar], Union[Awaitable[None], None]],
 ]
 
+
+class BarDeliveryError(DataStreamError):
+    """Raised when a completed bar cannot be delivered safely downstream."""
+
+
 @dataclass
 class InformationBarState:
     """Mutable per-processor bucket state preserved across tick batches."""
@@ -118,10 +123,17 @@ class InformationBarState:
         }
 
     def emit_bar(self) -> InformationBar:
+        bar = self._build_completed_bar()
+        self._commit_completed_bar()
+        return bar
+
+    def _build_completed_bar(self) -> InformationBar:
+        """Build the current completed bar without advancing mutable state."""
+
         if self.open_price is None:
             raise DataStreamError("cannot emit an empty Information-Space bar.")
 
-        bar = {
+        return {
             "bar_id": self.bar_id,
             "open": float(self.open_price),
             "high": float(self.high_price),
@@ -132,9 +144,14 @@ class InformationBarState:
             "tick_count": int(self.tick_count),
             "source_processor": self.source_processor,
         }
+
+    def _commit_completed_bar(self) -> None:
+        """Advance state exactly once after successful downstream delivery."""
+
+        if self.open_price is None:
+            raise DataStreamError("cannot commit an empty Information-Space bar.")
         self.bar_id += 1
         self.reset_current_bucket()
-        return bar
 
     def reset_current_bucket(self) -> None:
         self.open_price = None
@@ -170,8 +187,8 @@ def _tick_price(tick: Tick) -> float:
 
 def _tick_size(tick: Tick) -> float:
     size = float(tick["s"])
-    if size < 0.0:
-        raise DataStreamError("tick size must be non-negative.")
+    if not isfinite(size) or size < 0.0:
+        raise DataStreamError("tick size must be finite and non-negative.")
     return size
 
 
@@ -312,24 +329,48 @@ class DynamicVolumeProcessor:
         self.rolling_volume = RollingWelford(lookback_window)
         self.dropped_ticks_count = 0
         self._last_processed_time = monotonic()
+        self._delivery_failure: Optional[Exception] = None
 
     async def process_tick(self, tick: Tick) -> None:
         """Process one standardized tick and emit a bar when volume completes."""
+
+        if self._delivery_failure is not None:
+            raise BarDeliveryError(
+                "processor is halted after a downstream bar delivery failure; "
+                "restart and rehydrate before processing more ticks."
+            ) from self._delivery_failure
+
         try:
             _validate_tick(tick)
             self.state.observe(tick)
-
-            if self.state.volume >= self._completion_threshold:
-                completed_bar = self.state.emit_bar()
-                self.rolling_volume.update(float(completed_bar["volume"]))
-                await self._emit(completed_bar)
-            self._last_processed_time = monotonic()
         except Exception as exc:
             self.dropped_ticks_count += 1
             logger.warning(
                 f"Dropped invalid tick: {exc}; raw_tick={tick!r}"
             )
             return
+
+        if self.state.volume >= self._completion_threshold:
+            completed_bar = self.state._build_completed_bar()
+            completed_volume = float(completed_bar["volume"])
+            try:
+                await self._emit(completed_bar)
+            except Exception as exc:
+                self._delivery_failure = exc
+                logger.exception(
+                    "Fatal downstream bar delivery failure; processor halted "
+                    "with completed bucket uncommitted | bar_id=%s",
+                    completed_bar["bar_id"],
+                )
+                raise BarDeliveryError(
+                    "downstream bar delivery failed; processor state was not "
+                    "advanced and restart/rehydration is required."
+                ) from exc
+
+            self.state._commit_completed_bar()
+            self.rolling_volume.update(completed_volume)
+
+        self._last_processed_time = monotonic()
 
     @property
     def last_processed_time(self) -> float:
@@ -370,6 +411,7 @@ class DynamicVolumeProcessor:
 
 
 __all__ = [
+    "BarDeliveryError",
     "BarSink",
     "DynamicVolumeProcessor",
     "InformationBar",

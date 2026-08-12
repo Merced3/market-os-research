@@ -108,22 +108,23 @@ This is the consequence-ranked research and integrity backlog. It is not proof t
 
 ### RISK-P1-005: Non-Finite Trade Sizes Pass Processor Validation
 
-- **Problem:** `_tick_size()` rejects negative values but does not reject `NaN` or positive infinity. Those values can enter `InformationBarState` even though prices already require finiteness.
-- **Why it matters:** A `NaN` volume can prevent the current bar from ever satisfying its threshold; infinity can emit a non-finite bar and poison the rolling threshold. Either path can corrupt or halt the research stream without an honest feed-integrity decision.
-- **Status:** Confirmed during the Preliminary Integrity Audit; open. Repairing validation/state semantics is a separate behavior-changing P1 task outside this audit's diagnostic scope.
+- **Problem (historical):** Before this repair, `_tick_size()` rejected negative values but did not explicitly reject `NaN` or positive/negative infinity. Non-finite values could reach `InformationBarState` even though prices already required finiteness.
+- **Why it mattered:** A `NaN` volume could prevent the current bar from ever satisfying its threshold; infinity could emit a non-finite bar and poison the rolling threshold. Either path could corrupt or halt the research stream without an honest feed-integrity decision.
+- **Status:** Repaired and verified by deterministic black-box tests. All non-finite sizes are rejected at the validation boundary before state mutation; existing negative-size rejection remains, zero-size behavior is unchanged, and the next valid tick resumes from the exact preceding processor and rolling state.
 - **Evidence affected:** Any session containing a non-finite size that was accepted by the processor.
-- **Acceptance test:** Reject non-finite sizes before state mutation and prove the following valid tick resumes from unchanged state.
-- **Implementation link:** `data_processors.py`; schedule as a focused P1 integrity repair without changing the Information-Bar research rule.
+- **Acceptance test (passed):** Reject `NaN`, positive infinity, and negative infinity before state mutation; verify every current-bucket field, direction/size count, prior-tick state, `bar_id`, rolling reference, threshold, and health pulse remain unchanged; then prove the following valid tick completes from that exact prior state.
+- **Implementation link:** `data_processors.py`, `tests/test_data_processors.py`.
 - **Rerun required:** Yes for any affected session.
 
 ### RISK-P1-006: Downstream Sink Failure Can Advance And Lose A Bar
 
-- **Problem:** `DynamicVolumeProcessor.process_tick()` resets the completed bucket and updates rolling statistics before awaiting its sink. A sink exception is then caught by the broad invalid-tick handler and reported as a dropped tick even though processor state already advanced.
-- **Why it matters:** The processor can lose a completed bar while its next threshold and `bar_id` move forward, desynchronizing downstream evidence from the construction state.
-- **Status:** Confirmed by code inspection during the Preliminary Integrity Audit; open.
+- **Problem (historical):** Before this repair, `DynamicVolumeProcessor.process_tick()` reset the completed bucket and updated rolling statistics before awaiting its sink. A sink exception was then caught by the broad invalid-tick handler and reported as a dropped tick even though processor state had already advanced.
+- **Why it mattered:** The processor could lose a completed bar while its next threshold and `bar_id` moved forward, desynchronizing downstream evidence from the construction state.
+- **Status:** Repaired and verified by deterministic black-box tests. Synchronous and asynchronous sink failures now raise a fatal `BarDeliveryError`, bypass invalid-tick/drop accounting, retain the completed bucket, and leave `bar_id`, rolling-volume reference, next threshold, and processed pulse unadvanced. The processor then refuses every later tick until restart/rehydration. Successful delivery commits local state exactly once.
 - **Evidence affected:** Any session in which a processor sink failed during bar delivery.
-- **Acceptance test:** Define and test an atomic/recoverable delivery contract so a sink failure cannot masquerade as invalid input or silently create a missing bar with advanced state.
-- **Implementation link:** `data_processors.py` and focused failure-path tests; separate P1 repair.
+- **Acceptance test (passed):** Prove the fail-stop contract for synchronous and asynchronous sinks, unchanged local construction state on failure, no invalid-tick classification, refusal of subsequent ticks, and exactly-once local state advancement after successful delivery.
+- **Implementation link:** `data_processors.py`, `tests/test_data_processors.py`.
+- **Integrity boundary:** A sink could perform an external side effect and then raise. This local contract cannot prove end-to-end exactly-once delivery or roll back an external consumer; it stops further local mutation so restart/Warm Boot recovery can handle the ambiguous session explicitly.
 - **Rerun required:** Yes for sessions with an unproven delivery gap.
 
 ## P2 — Required Before Economic Claims

@@ -208,6 +208,13 @@ A checked box, `CLOSED` phase, or completed milestone records engineering/histor
     - [x] Mark evaluator logs and observer presentation as exploratory while preserving legacy database/API schema identifiers.
   - **Decision Boundary:** No replacement Information-Bar formula, threshold, lookback, or overshoot policy was selected. Those scientific choices remain **Pending Audit**.
 
+- [x] **Focused P1 Engineering-Integrity Repair (Unnumbered): Processor Input and Delivery Atomicity (`data_processors.py`) — IMPLEMENTED**
+  - **The Thesis:** Invalid trade sizes must never alter a bar, and a completed bar is not safely committed until its downstream consumer accepts it. If delivery fails, the engine must stop visibly with construction state unadvanced rather than silently skipping evidence.
+  - **Tasks:**
+    - [x] Reject `NaN`, positive infinity, and negative infinity trade sizes before processor mutation, preserve zero-size behavior, and prove the next valid tick resumes from unchanged state (`RISK-P1-005`).
+    - [x] Make synchronous and asynchronous sink failures raise a fatal delivery error without entering the invalid-tick/drop path or advancing the completed bucket, `bar_id`, rolling-volume reference, next threshold, or processed pulse; latch the processor until restart and verify successful delivery commits local state exactly once (`RISK-P1-006`).
+  - **Evidence Status:** Implemented engineering behavior verified by deterministic tests; not Research-Validated evidence, not a research trial, and not the start of Milestone 1.
+
 - [ ] **Ongoing Governance Prerequisite: Research Constitution & Trial Accountability (`RESEARCH_VALIDATION_PROTOCOL.md`, `RESEARCH_TRIAL_LEDGER.md`)**
   - **The Thesis:** If rules change after results are visible, the test can quietly become designed around the desired answer. Every required decision and every executed attempt must be frozen and remembered before evidence can be confirmatory.
   - **Tasks:**

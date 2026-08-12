@@ -2,6 +2,10 @@
 
 This document outlines the strict engineering standards for all unit and integration tests within this repository. All developers and AI agents (e.g., CodeX) must adhere to these rules when creating or refactoring tests.
 
+**If you want to run all tests:** `python -m pytest tests/ -v` *(Make sure your python enviroment is enabled)*
+
+Any specific test you want to run in the `tests/` folder will say in that specific test script, it will have detialed instructions near the top of each script. If you want a more complicated or detialed test, run the harness script found in `tools/` folder.
+
 ## 1. The "Black Box" Principle (No Cardboard Cutouts)
 
 Tests must evaluate the **actual behavior and outcomes** of a module, not its internal implementation.
