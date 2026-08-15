@@ -127,6 +127,26 @@ This is the consequence-ranked research and integrity backlog. It is not proof t
 - **Integrity boundary:** A sink could perform an external side effect and then raise. This local contract cannot prove end-to-end exactly-once delivery or roll back an external consumer; it stops further local mutation so restart/Warm Boot recovery can handle the ambiguous session explicitly.
 - **Rerun required:** Yes for sessions with an unproven delivery gap.
 
+### RISK-P1-007: Historical Ordering And Warm-Boot Seam Remain Unresolved
+
+- **Problem:** For Massive/Polygon, M1A preserves provider-native timestamps, sequence, and trade identity, but Warm Boot still sorts using compatibility `t` and still removes live overlap using timestamp-only logic. Historical SIP precision and provider ordering evidence are preserved for later analysis; they are not yet used to order or deduplicate events.
+- **Why it matters:** Distinct trades can share a compatibility-millisecond timestamp, and evidence preservation alone cannot prove that historical replay and live continuation present the processor with an equivalent ordered stream.
+- **Status:** Open for M1B. M1A supplies the evidence needed to investigate the seam but does not define the canonical clock, missing-sequence handling, tie-break, reset/gap/reconnect behavior, or overlap identity.
+- **Evidence affected:** Any future claim that Warm Boot reproduces the same live information state or that the historical/live seam is complete and order-equivalent.
+- **Acceptance test:** Freeze and test the observation/replay clock, timestamp-resolution handling, ordering and tie-break rules, sequence scope and exceptional behavior, and identity-aware historical/live overlap contract across same-time and seam-boundary fixtures.
+- **Implementation link:** Phase 5, Milestone 1, work package M1B; `data_providers.py`, `core_shared/pipeline_factory.py`, and Warm Boot seam tests.
+- **Rerun required:** Yes for confirmatory evidence produced before the M1B replay/seam contract is implemented.
+
+### RISK-P1-008: Durable Provider-Evidence Retention Is Unresolved
+
+- **Problem:** M1A preserves Massive/Polygon provider evidence while an event moves through the in-memory ingestion boundary, but the repository has no durable raw/provider-event archive.
+- **Why it matters:** In-memory event preservation does not create historical accumulation for newly introduced provider fields. Once an event leaves memory, later registered research cannot assume those observations are locally recoverable.
+- **Status:** Open and deliberately outside M1A. No database technology, file format, compression, retention period, or archival schema has been selected.
+- **Evidence affected:** Future research that requires provider evidence not retained by an upstream historical interface or requires exact reproduction of the originally observed live event record.
+- **Acceptance test:** Define the research retention objective and integrity requirements before selecting an implementation; then prove preserved individual-trade evidence can be reproduced without exposing it automatically to features or changing a frozen experiment.
+- **Implementation link:** Future provider-evidence archive decision; M1A establishes in-memory preservation only.
+- **Rerun required:** Pending the future research question and source-data availability.
+
 ## P2 — Required Before Economic Claims
 
 ### RISK-P2-001: No Search-Wide Multiple-Testing Control

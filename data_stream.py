@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 import asyncio
+from copy import deepcopy
 from dataclasses import dataclass
 import importlib
 import inspect
@@ -31,6 +32,8 @@ from core_shared.config import LIVE_TICK_QUEUE_MAXSIZE
 
 
 STANDARD_TICK_KEYS = frozenset(("p", "s", "t"))
+PROVIDER_EVIDENCE_KEY = "provider_evidence"
+_PROVIDER_EVIDENCE_KEYS = frozenset(("provider", "source", "record"))
 
 Tick = Mapping[str, Any]
 TickBatch = Sequence[Tick]
@@ -147,7 +150,7 @@ class TickDeque:
         return await self.append_many((tick,))
 
     async def append_many(self, ticks: Iterable[Mapping[str, Any]]) -> int:
-        """Append strict `{p, s, t}` ticks with bounded FIFO backpressure."""
+        """Append normalized ticks with bounded FIFO backpressure."""
 
         normalized_ticks = [normalize_trade_tick(tick) for tick in ticks]
         accepted = 0
@@ -360,7 +363,7 @@ class BaseTradeStreamer(ABC):
 
     @abstractmethod
     def extract_trade_ticks(self, raw_message: Any) -> List[dict[str, Any]]:
-        """Convert one provider message into strict `{p, s, t}` ticks."""
+        """Convert one provider message into normalized trade events."""
 
     def message_event_count(self, raw_message: Any) -> int:
         """Return provider-native event count for diagnostics."""
@@ -376,7 +379,13 @@ def normalize_symbol(symbol: str) -> str:
 
 
 def normalize_trade_tick(tick: Mapping[str, Any]) -> dict[str, Any]:
-    """Return the strict downstream tick shape: price, size, timestamp-ms."""
+    """Normalize compatibility fields and preserve isolated provider evidence.
+
+    Plain compatibility ticks retain their historical exact ``{p, s, t}``
+    shape. When an adapter supplies a provider-evidence envelope, its native
+    individual-trade record is deep-copied so normalization and queue transport
+    cannot irreversibly strip or alias that evidence.
+    """
 
     missing = STANDARD_TICK_KEYS.difference(tick.keys())
     if missing:
@@ -385,10 +394,45 @@ def normalize_trade_tick(tick: Mapping[str, Any]) -> dict[str, Any]:
             + ", ".join(sorted(missing))
         )
 
-    return {
+    normalized_tick = {
         "p": float(tick["p"]),
         "s": int(tick["s"]),
         "t": int(tick["t"]),
+    }
+
+    if PROVIDER_EVIDENCE_KEY in tick:
+        normalized_tick[PROVIDER_EVIDENCE_KEY] = _normalize_provider_evidence(
+            tick[PROVIDER_EVIDENCE_KEY]
+        )
+
+    return normalized_tick
+
+
+def _normalize_provider_evidence(evidence: Any) -> dict[str, Any]:
+    if not isinstance(evidence, Mapping):
+        raise DataStreamError("provider_evidence must be a mapping.")
+
+    missing = _PROVIDER_EVIDENCE_KEYS.difference(evidence.keys())
+    if missing:
+        raise DataStreamError(
+            "provider_evidence is missing required keys: "
+            + ", ".join(sorted(missing))
+        )
+
+    provider = evidence["provider"]
+    source = evidence["source"]
+    record = evidence["record"]
+    if not isinstance(provider, str) or not provider.strip():
+        raise DataStreamError("provider_evidence provider must be non-empty.")
+    if not isinstance(source, str) or not source.strip():
+        raise DataStreamError("provider_evidence source must be non-empty.")
+    if not isinstance(record, Mapping):
+        raise DataStreamError("provider_evidence record must be a mapping.")
+
+    return {
+        "provider": provider,
+        "source": source,
+        "record": deepcopy(dict(record)),
     }
 
 
@@ -553,6 +597,7 @@ async def _sleep_or_stop(
 
 
 __all__ = [
+    "PROVIDER_EVIDENCE_KEY",
     "STANDARD_TICK_KEYS",
     "BaseTradeStreamer",
     "BatchProcessor",

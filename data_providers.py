@@ -25,6 +25,7 @@ from data_stream import (
     BaseTradeStreamer,
     DataStreamError,
     HistoricalDataClient,
+    PROVIDER_EVIDENCE_KEY,
     normalize_symbol,
     normalize_trade_tick,
 )
@@ -45,6 +46,7 @@ ALPACA_SECRET_KEY_ENV_VAR = "ALPACA_SECRET_KEY"
 
 DEFAULT_DATA_PROVIDER = "polygon"
 DEFAULT_TARGET_SYMBOL = "QQQ"
+MASSIVE_POLYGON_PROVIDER_ID = "massive_polygon"
 
 _ALPACA_STOP_SENTINEL = object()
 
@@ -522,7 +524,7 @@ async def authenticate_and_subscribe_polygon(
 
 
 def extract_polygon_trade_ticks(raw_message: Any) -> List[dict[str, Any]]:
-    """Parse one Polygon payload into strict `{p, s, t}` ticks."""
+    """Parse Polygon trades while retaining native individual-record evidence."""
 
     return _extract_polygon_trade_ticks_from_payload(_decode_payload(raw_message))
 
@@ -712,6 +714,11 @@ def _normalize_polygon_historical_trade(
                 "p": trade["price"],
                 "s": trade["size"],
                 "t": sip_timestamp_ns // 1_000_000,
+                PROVIDER_EVIDENCE_KEY: {
+                    "provider": MASSIVE_POLYGON_PROVIDER_ID,
+                    "source": "historical",
+                    "record": trade,
+                },
             }
         )
     except (KeyError, TypeError, ValueError) as exc:
@@ -806,6 +813,11 @@ def _extract_polygon_trade_ticks_from_payload(payload: Any) -> List[dict[str, An
                             "p": message["p"],
                             "s": message["s"],
                             "t": message["t"],
+                            PROVIDER_EVIDENCE_KEY: {
+                                "provider": MASSIVE_POLYGON_PROVIDER_ID,
+                                "source": "live",
+                                "record": message,
+                            },
                         }
                     )
                 )
@@ -841,6 +853,7 @@ __all__ = [
     "DEFAULT_DATA_PROVIDER",
     "DEFAULT_TARGET_SYMBOL",
     "HISTORICAL_PROVIDER_REGISTRY",
+    "MASSIVE_POLYGON_PROVIDER_ID",
     "POLYGON_API_KEY_ENV_VAR",
     "POLYGON_EVENT_PREFIX",
     "POLYGON_REST_API_URL",

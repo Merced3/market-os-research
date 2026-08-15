@@ -78,6 +78,7 @@ A checked box, `CLOSED` phase, or completed milestone records engineering/histor
     - [x] Defined a common asynchronous trade-stream contract and normalized provider payloads into a shared tick shape.
     - [x] Added Polygon and Alpaca provider adapters while keeping authentication, subscription, and vendor-specific parsing outside the research engine.
     - [x] Routed normalized ticks through the `TickDeque` queue abstraction and processor interface so ingestion and downstream work could advance independently; the original Phase 2 live wiring did not configure a bound. Phase 5 later implemented bounded application-level backpressure, while provider-specific limitations remain tracked separately.
+  - **Later Integrity Note (Phase 5 M1A):** The `{p,s,t}` projection successfully served as the implemented shared Phase 2 transport shape. Phase 5 later found that it was too destructive for a confirmatory research-data preservation boundary because provider identity, ordering, timing, condition, and provenance evidence was discarded. For the current Massive/Polygon research path, M1A supersedes that preservation boundary while temporarily retaining the compatibility fields so the preservation refactor can be isolated from later ordering, eligibility, and sampling decisions.
 
 - [x] **Milestone 2: Adaptive Information-Bar Construction (`data_processors.py`)**
   - **The Thesis:** A minute can contain either a flood of trading or almost nothing, so activity-triggered sampling might create more comparable research rows. That benefit is a hypothesis under audit, not a consequence guaranteed by closing on volume.
@@ -151,6 +152,7 @@ A checked box, `CLOSED` phase, or completed milestone records engineering/histor
   - **Tasks:**
     - [x] **Historical REST API Adapter:** Engineer a one-shot ingestion module (e.g., in `data_providers.py`) to query the broker for the exact trailing ticks/trades required to fully saturate the `RollingWelford` and `MatrixBuilder` Ring Buffers.
     - [x] **Idempotent Startup Sequence:** Modify the `harness.py` execution pipeline to run the historical REST payload through the `DynamicVolumeProcessor` at maximum CPU speed, seamlessly and automatically swapping to the live `asyncio` WebSocket stream the moment the historical timeline reaches the present millisecond.
+  - **Later Integrity Note (Phase 5):** The Phase 5 data-contract audit found that provider sequence and trade identity were discarded, historical SIP timestamps were reduced to compatibility-millisecond precision, and the live overlap seam used timestamp-only logic. M1A preserves the provider evidence needed to investigate those boundaries; it does not repair the seam. M1B must re-establish historical/live replay ordering and overlap parity before confirmatory evidence is permitted.
 
 ### Phase 4: Live Deployment & The Leaderboard — CLOSED
 
@@ -224,18 +226,40 @@ A checked box, `CLOSED` phase, or completed milestone records engineering/histor
     - [ ] Mark every pre-Phase-5 result exploratory and preserve every actually executed alternative or rerun in its declared search family.
     - [ ] Do not register `RVA-0001` until the bar, readiness, label, cost, null, fold, and data contracts required by the protocol are frozen.
 
-- [ ] **Milestone 1 — Information-Bar Research Contract (`data_processors.py`, pipeline configuration, diagnostics)**
+- [ ] **Milestone 1 — Information-Bar Research Contract (`data_stream.py`, `data_providers.py`, queue transport, Warm Boot inputs, `data_processors.py`, pipeline configuration, diagnostics)**
   - **The Thesis:** Every later conclusion is built on the rows the bar constructor creates. If those rows collapse into accidental one-trade snapshots, the engine is measuring a different experiment than the one we think we designed.
   - **Research Design Principle:** Start small, establish that the representation/research pipeline behaves honestly, and expand only when evidence or a specific diagnosed failure mode justifies additional complexity.
-  - **Tasks:**
-    - [ ] Define a versioned Information-Bar specification, including required inputs, threshold state, session behavior, trade corrections, feed gaps, and whole-trade overshoot semantics.
-    - [ ] Keep operational safety bounds such as queue capacity/backpressure separate from research representation choices such as the bar construction and threshold.
-    - [ ] Begin with a deliberately small proposed comparison family: a clock-time baseline, fixed-volume sampling, and potentially fixed-dollar-volume sampling. These are proposals under consideration, not frozen decisions or parameter values.
-    - [ ] Defer adaptive-volume, entropy, imbalance, run-bar, and other specialized constructions unless evidence or a specifically diagnosed failure mode later justifies the added complexity.
-    - [ ] Count every construction actually executed, and compare the initial family with outcome-independent representation and integrity diagnostics—not by selecting whichever construction produces the most profitable candidates.
-    - [ ] Require positive/finite thresholds, causal updates, deterministic results for identical streams, and no unintended sub-unit/one-trade collapse unless the frozen contract explicitly permits it.
-    - [ ] Ask what one completed row represents; whether construction is deterministic and causal; whether it collapses into one-trade rows; how volume, trade count, wall-clock duration, and overshoot are distributed; how behavior changes across sessions and around the open/close; whether gaps and corrections remain observable; and how large atomic trades affect boundaries.
-    - [ ] Define an acceptance/abandonment rule from representation and data-integrity properties before candidate outcomes are inspected.
+  - [x] **M1A — Trade-Event Evidence Preservation — IMPLEMENTED**
+    - **The Thesis:** The engine cannot make honest later decisions about a trade if ingestion has already erased what the provider reported. Preserve the evidence first, while keeping it isolated from the mathematics until the research policy decides whether any part of it matters.
+    - **Tasks:**
+      - [x] Retain current common processing fields `p`, `s`, and `t`, and place provider identity, ingestion source, and a deep-copied individual trade record in an isolated `provider_evidence` area when supplied.
+      - [x] For Massive/Polygon trades, preserve provider-native identity, timestamp precision, sequence, exact additional size representations, conditions, corrections, venue/TRF provenance, and unknown future individual-trade fields without manufacturing absent values or interpreted booleans.
+      - [x] Carry provider evidence through extraction, normalization, `TickDeque`, the live consumer, Warm Boot inputs, and the `DynamicVolumeProcessor` input boundary without changing FIFO, capacity, backpressure, shutdown, or current compatibility mathematics.
+      - [x] Prove with deterministic regression tests that provider evidence does not enter completed sampling rows, transformer packets, matrix columns, or candidate features and does not change bar or downstream mathematical output for identical compatibility values.
+    - **Boundary:** This implements an in-memory evidence-preservation boundary only. The implemented envelope is currently populated only by the Massive/Polygon live and historical trade adapters; Alpaca remains on the compatibility-only Phase 2 path and is outside M1A. This does not freeze the complete data contract, authorize provider metadata as a feature, interpret conditions, select eligibility or sampling rules, repair ordering/overlap behavior, or create durable provider-event storage.
+  - [ ] **M1B — Historical Ordering & Warm-Boot Seam**
+    - **The Thesis:** Preserving timestamps, sequence, and identity makes a trustworthy replay possible, but the engine still needs an explicit rule for reconstructing what could have been known and for separating true overlap from a different trade at the same time.
+    - **Tasks:**
+      - [ ] Freeze the canonical observation/replay clock and its resolution without inventing precision the provider did not supply.
+      - [ ] Decide and test ordering and tie-break behavior, including sequence reset, gap, duplicate, decrease, and reconnect semantics.
+      - [ ] Replace timestamp-only historical/live overlap assumptions with a frozen identity and deduplication contract, then prove replay parity at the Warm Boot seam.
+  - [ ] **M1C — Sampling-Row Time / Integrity Metadata**
+    - **The Thesis:** A completed row must retain enough honest context to reveal duration, session changes, gaps, and report-integrity boundaries without silently turning that context into a predictive feature.
+    - **Tasks:**
+      - [ ] Define which time and integrity metadata belongs on a completed sampling row and which provider evidence must stop at the processor boundary.
+      - [ ] Keep missing, late, corrected, session, and gap states distinguishable without choosing trade-eligibility policy or translating provider conditions into convenient booleans.
+      - [ ] Add deterministic diagnostics for wall-clock duration, session boundaries, feed gaps, corrections, and large atomic trades before interpreting downstream output.
+  - [ ] **M1D — Small Sampling Comparison & Acceptance Rule**
+    - **The Thesis:** The replacement sampling rule must be selected because it creates stable, causal, interpretable rows—not because one attempted construction happens to produce the most attractive candidates.
+    - **Tasks:**
+      - [ ] Define a versioned sampling specification, including required inputs, threshold state, session behavior, trade corrections, feed gaps, and whole-trade overshoot semantics.
+      - [ ] Keep operational safety bounds such as queue capacity/backpressure separate from research representation choices such as construction and threshold.
+      - [ ] Begin with a deliberately small proposed comparison family: a clock-time baseline, fixed-volume sampling, and potentially fixed-dollar-volume sampling. These remain proposals, not frozen decisions or parameter values.
+      - [ ] Defer adaptive-volume, entropy, imbalance, run-bar, and other specialized constructions unless evidence or a specifically diagnosed failure mode later justifies the added complexity.
+      - [ ] Count every construction actually executed, and compare the initial family using outcome-independent representation and integrity diagnostics—not by selecting whichever construction produces the most profitable candidates.
+      - [ ] Require positive/finite thresholds, causal updates, deterministic results for identical streams, and no unintended sub-unit/one-trade collapse unless the frozen contract explicitly permits it.
+      - [ ] Examine what one completed row represents; whether construction is deterministic and causal; whether it collapses into one-trade rows; how volume, trade count, wall-clock duration, and overshoot are distributed; how behavior changes across sessions and around the open/close; whether gaps and corrections remain observable; and how large atomic trades affect boundaries.
+      - [ ] Define an acceptance/abandonment rule from representation and data-integrity properties before candidate outcomes are inspected.
   - **Pending Audit:** The final bar family, formula, parameters, and overshoot/session policies require research input; this roadmap does not select them.
 
 - [ ] **Milestone 2: Honest Feature Readiness (`data_transformers.py`, `engine_research/matrix_builder.py`)**

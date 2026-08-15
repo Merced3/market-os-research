@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from copy import deepcopy
 import os
 from pathlib import Path
 import sys
@@ -19,10 +20,12 @@ from data_processors import DynamicVolumeProcessor  # noqa: E402
 from data_stream import (  # noqa: E402
     BaseTradeStreamer,
     DataStreamError,
+    PROVIDER_EVIDENCE_KEY,
     STANDARD_TICK_KEYS,
     TickDeque,
     TickQueueClosedError,
     ingest_trade_stream,
+    normalize_trade_tick,
     process_queue_stub,
 )
 
@@ -90,6 +93,72 @@ class MockGenericProvider(BaseTradeStreamer):
 
 
 class DataStreamPipelineTests(unittest.IsolatedAsyncioTestCase):
+    def test_plain_compatibility_tick_retains_exact_three_key_shape(self) -> None:
+        normalized = normalize_trade_tick(
+            {
+                "p": "501.25",
+                "s": "10",
+                "t": "1900000000123",
+                "unscoped_extra": "not-provider-evidence",
+            }
+        )
+
+        self.assertEqual(
+            normalized,
+            {"p": 501.25, "s": 10, "t": 1_900_000_000_123},
+        )
+        self.assertEqual(set(normalized), STANDARD_TICK_KEYS)
+
+    async def test_queue_preserves_deep_copied_provider_evidence(self) -> None:
+        provider_record = {
+            "ev": "T",
+            "p": 501.25,
+            "s": 10,
+            "t": 1_900_000_000_123,
+            "q": 42,
+            "future_provider_field": {"nested": ["kept"]},
+        }
+        expected_record = deepcopy(provider_record)
+        source_tick = {
+            "p": 501.25,
+            "s": 10,
+            "t": 1_900_000_000_123,
+            PROVIDER_EVIDENCE_KEY: {
+                "provider": "massive_polygon",
+                "source": "live",
+                "record": provider_record,
+            },
+        }
+
+        normalized = normalize_trade_tick(source_tick)
+        provider_record["future_provider_field"]["nested"].append(
+            "source-mutated"
+        )
+        self.assertEqual(
+            normalized[PROVIDER_EVIDENCE_KEY]["record"],
+            expected_record,
+        )
+
+        tick_queue = TickDeque(maxsize=1)
+        await tick_queue.append(normalized)
+        normalized[PROVIDER_EVIDENCE_KEY]["record"]["future_provider_field"][
+            "nested"
+        ].append("normalized-mutated")
+
+        queued_tick = (await tick_queue.pop_batch(max_items=1))[0]
+        self.assertEqual(
+            set(queued_tick),
+            STANDARD_TICK_KEYS | {PROVIDER_EVIDENCE_KEY},
+        )
+        self.assertEqual(
+            queued_tick[PROVIDER_EVIDENCE_KEY],
+            {
+                "provider": "massive_polygon",
+                "source": "live",
+                "record": expected_record,
+            },
+        )
+
     async def test_raw_payloads_are_exposed_without_normalization(self) -> None:
         raw_payloads = _build_generic_payloads(total_ticks=12, ticks_per_message=3)
         provider = MockGenericProvider(raw_payloads)

@@ -25,6 +25,129 @@ from engine_research.walk_forward_validator import (  # noqa: E402
 
 
 class InformationSpacePipelineTests(unittest.IsolatedAsyncioTestCase):
+    async def _run_compatibility_stream(
+        self,
+        ticks: list[dict],
+    ) -> tuple[list[float], list[int], list[dict], list[dict]]:
+        """Run ticks through the public pipeline and snapshot observable state."""
+
+        pipeline = build_information_pipeline()
+        processor = pipeline.tick_processor
+        heartbeat = pipeline.evaluation_heartbeat
+        self.assertIsInstance(processor, DynamicVolumeProcessor)
+        self.assertIsNotNone(heartbeat)
+
+        threshold_trajectory: list[float] = []
+        completed_bar_trajectory: list[int] = []
+        for tick in ticks:
+            await pipeline.process_tick(tick)
+            threshold_trajectory.append(processor.active_completion_threshold)
+            completed_bar_trajectory.append(
+                len(heartbeat.snapshot_bars())
+            )
+
+        return (
+            threshold_trajectory,
+            completed_bar_trajectory,
+            heartbeat.snapshot_bars(),
+            heartbeat.matrix_builder.snapshot(),
+        )
+
+    async def test_m1a_provider_evidence_is_downstream_transparent(
+        self,
+    ) -> None:
+        """Provider evidence must not alter or expand downstream mathematics."""
+
+        plain_ticks = [
+            {"p": 100.00, "s": 4, "t": 1_900_000_000_001},
+            {"p": 100.25, "s": 6, "t": 1_900_000_000_002},
+            {"p": 100.10, "s": 11, "t": 1_900_000_000_003},
+            {"p": 100.40, "s": 3, "t": 1_900_000_000_004},
+            {"p": 100.20, "s": 7, "t": 1_900_000_000_005},
+            {"p": 100.60, "s": 2, "t": 1_900_000_000_006},
+        ]
+        enriched_ticks = [
+            {
+                **tick,
+                "provider_evidence": {
+                    "provider": "massive_polygon",
+                    "source": "live",
+                    "record": {
+                        "ev": "T",
+                        "sym": "QQQ",
+                        "x": 4,
+                        "i": f"trade-{index}",
+                        "z": 3,
+                        "p": tick["p"],
+                        "s": tick["s"],
+                        "ds": f"{tick['s']}.125",
+                        "c": [0, 37],
+                        "t": tick["t"],
+                        "pt": tick["t"] - 1,
+                        "q": 10_000 + index,
+                        "trfi": 202,
+                        "trft": tick["t"] - 1,
+                        "future_provider_field": {
+                            "opaque_value": index,
+                        },
+                    },
+                },
+            }
+            for index, tick in enumerate(plain_ticks)
+        ]
+
+        plain_result = await self._run_compatibility_stream(plain_ticks)
+        enriched_result = await self._run_compatibility_stream(enriched_ticks)
+
+        plain_thresholds, plain_completions, plain_bars, plain_matrix = (
+            plain_result
+        )
+        (
+            enriched_thresholds,
+            enriched_completions,
+            enriched_bars,
+            enriched_matrix,
+        ) = enriched_result
+
+        self.assertEqual(enriched_thresholds, plain_thresholds)
+        self.assertEqual(enriched_completions, plain_completions)
+        self.assertEqual(enriched_bars, plain_bars)
+        self.assertEqual(enriched_matrix, plain_matrix)
+
+        self.assertEqual(plain_completions, [0, 1, 2, 3, 4, 5])
+        self.assertEqual(len(plain_bars), 5)
+        self.assertEqual(len(plain_matrix), 5)
+
+        expected_bar_keys = {
+            "bar_id",
+            "open",
+            "high",
+            "low",
+            "close",
+            "volume",
+            "cumulative_delta",
+            "tick_count",
+            "source_processor",
+        }
+        for bar in enriched_bars:
+            self.assertEqual(set(bar), expected_bar_keys)
+
+        matrix_metadata_keys = {"bar_id", "source_processor"}
+        search_vocabulary = set(enriched_matrix[0]).difference(
+            matrix_metadata_keys
+        )
+        self.assertTrue(search_vocabulary)
+        self.assertTrue(
+            all(feature.startswith("Z_") for feature in search_vocabulary)
+        )
+        for row in enriched_matrix:
+            self.assertEqual(
+                set(row).difference(matrix_metadata_keys),
+                search_vocabulary,
+            )
+            self.assertNotIn("provider_evidence", row)
+            self.assertNotIn("future_provider_field", row)
+
     async def test_risk_p0_005_standard_factory_exhibits_threshold_collapse(
         self,
     ) -> None:
