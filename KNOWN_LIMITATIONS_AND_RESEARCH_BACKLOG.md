@@ -131,17 +131,17 @@ This is the consequence-ranked research and integrity backlog. It is not proof t
 
 - **Problem:** For Massive/Polygon, M1A preserves provider-native timestamps, sequence, and trade identity, but Warm Boot still sorts using compatibility `t` and still removes live overlap using timestamp-only logic. Historical SIP precision and provider ordering evidence are preserved for later analysis; they are not yet used to order or deduplicate events.
 - **Why it matters:** Distinct trades can share a compatibility-millisecond timestamp, and evidence preservation alone cannot prove that historical replay and live continuation present the processor with an equivalent ordered stream.
-- **Status:** Open for M1B. M1A supplies the evidence needed to investigate the seam but does not define the canonical clock, missing-sequence handling, tie-break, reset/gap/reconnect behavior, or overlap identity.
+- **Status:** Open for M1B. M1A supplies the provider evidence, and the implemented `tools/m1b_massive_seam_probe.py` diagnostic can preserve observed Massive live FIFO order and compare a reusable capture with later REST evidence. Deterministic fixtures verify the diagnostic contract only; no real QQQ capture/parity result is claimed, and the probe does not define the canonical clock, missing-sequence handling, tie-break, reset/gap/reconnect behavior, overlap identity, condition policy, or correction policy. `HISTORICAL OVERLAP NOT YET AVAILABLE` is explicitly not a parity failure.
 - **Evidence affected:** Any future claim that Warm Boot reproduces the same live information state or that the historical/live seam is complete and order-equivalent.
 - **Acceptance test:** Freeze and test the observation/replay clock, timestamp-resolution handling, ordering and tie-break rules, sequence scope and exceptional behavior, and identity-aware historical/live overlap contract across same-time and seam-boundary fixtures.
-- **Implementation link:** Phase 5, Milestone 1, work package M1B; `data_providers.py`, `core_shared/pipeline_factory.py`, and Warm Boot seam tests.
+- **Implementation link:** Phase 5, Milestone 1, work package M1B; diagnostic in `tools/m1b_massive_seam_probe.py` and its focused tests. Any later production repair belongs at the audited `data_providers.py` / `core_shared/pipeline_factory.py` Warm Boot seam, which this diagnostic does not change.
 - **Rerun required:** Yes for confirmatory evidence produced before the M1B replay/seam contract is implemented.
 
 ### RISK-P1-008: Durable Provider-Evidence Retention Is Unresolved
 
 - **Problem:** M1A preserves Massive/Polygon provider evidence while an event moves through the in-memory ingestion boundary, but the repository has no durable raw/provider-event archive.
 - **Why it matters:** In-memory event preservation does not create historical accumulation for newly introduced provider fields. Once an event leaves memory, later registered research cannot assume those observations are locally recoverable.
-- **Status:** Open and deliberately outside M1A. No database technology, file format, compression, retention period, or archival schema has been selected.
+- **Status:** Open and deliberately outside M1A. The M1B probe's small, operator-created capture file is a reusable artifact for one bounded seam comparison, not the general production/research archive contemplated here. No database technology, file format, compression, retention period, or archival schema has been selected for that archive.
 - **Evidence affected:** Future research that requires provider evidence not retained by an upstream historical interface or requires exact reproduction of the originally observed live event record.
 - **Acceptance test:** Define the research retention objective and integrity requirements before selecting an implementation; then prove preserved individual-trade evidence can be reproduced without exposing it automatically to features or changing a frozen experiment.
 - **Implementation link:** Future provider-evidence archive decision; M1A establishes in-memory preservation only.
