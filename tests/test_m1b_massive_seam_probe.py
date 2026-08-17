@@ -1,12 +1,18 @@
 from __future__ import annotations
 
+import asyncio
+from contextlib import redirect_stderr, redirect_stdout
 from copy import deepcopy
+from io import StringIO
 import os
 from pathlib import Path
 import sys
 import tempfile
 from typing import Any, AsyncIterator, Mapping
 import unittest
+from unittest.mock import patch
+
+from websockets.exceptions import InvalidURI
 
 
 os.environ["MARKET_OS_DISABLE_FILE_LOGGING"] = "1"
@@ -30,14 +36,21 @@ from data_stream import (  # noqa: E402
 from tools.m1b_massive_seam_probe import (  # noqa: E402
     CAPTURE_SCHEMA,
     CAPTURE_SCHEMA_VERSION,
+    CaptureConsole,
+    CaptureIdleTimeout,
+    DEFAULT_CAPTURE_IDLE_TIMEOUT_SECONDS,
     HISTORICAL_OVERLAP_NOT_YET_AVAILABLE,
+    MAX_CAPTURE_PROGRESS_UPDATES,
     PARITY_ANALYSIS_COMPLETE,
     SeamProbeError,
+    build_parser,
     compare_capture,
     capture_massive_live,
     fetch_massive_history_window,
     load_capture_artifact,
+    main,
     make_capture_artifact,
+    run_capture_command,
     write_comparison_report,
     write_capture_artifact,
 )
@@ -1375,6 +1388,766 @@ class M1BOperationalBoundaryTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("no integer SIP timestamps", result["reason"])
 
 
+class M1BCaptureRuntimeTests(unittest.IsolatedAsyncioTestCase):
+    async def test_startup_statuses_and_completed_artifact_are_safe_and_observed(
+        self,
+    ) -> None:
+        trade = _live_record(trade_id="only-trade", sequence=41)
+        streamer = _FakeMassiveStreamer(
+            [
+                [
+                    {
+                        "ev": "status",
+                        "status": "connected",
+                        "message": "Connected Successfully",
+                    },
+                    {
+                        "ev": "status",
+                        "status": "auth_success",
+                        "message": "authenticated",
+                    },
+                    {
+                        "ev": "status",
+                        "status": "success",
+                        "message": "subscribed to: T.QQQ",
+                    },
+                    trade,
+                ]
+            ]
+        )
+        streamer.websocket_url = "wss://delayed.massive.com/stocks"
+        output = StringIO()
+
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            artifact_path = Path(temporary_directory) / "capture.json"
+            artifact = await run_capture_command(
+                "QQQ",
+                1,
+                artifact_path,
+                streamer=streamer,
+                output_stream=output,
+            )
+            saved = load_capture_artifact(artifact_path)
+
+        rendered = output.getvalue()
+        self.assertIn("M1B Massive seam capture\n", rendered)
+        self.assertIn("Symbol: QQQ\n", rendered)
+        self.assertIn("Target: 1 trades\n", rendered)
+        self.assertIn("Feed: wss://delayed.massive.com/stocks\n", rendered)
+        self.assertIn("Artifact is written only after a complete capture.\n", rendered)
+        self.assertIn("Connected.\n", rendered)
+        self.assertIn("Authentication successful.\n", rendered)
+        self.assertIn("Subscribed to T.QQQ.\n", rendered)
+        self.assertIn("Waiting for trades...\n", rendered)
+        self.assertEqual(saved, artifact)
+        self.assertEqual(saved["event_count"], 1)
+        self.assertEqual(saved["events"][0]["provider_record"], trade)
+        self.assertNotIn("status", saved["events"][0]["provider_record"])
+        self.assertTrue(streamer.cleaned_up)
+
+    async def test_direct_trade_does_not_manufacture_provider_success_statuses(
+        self,
+    ) -> None:
+        streamer = _FakeMassiveStreamer(
+            [[_live_record(trade_id="without-status")]]
+        )
+        observed_statuses: list[str] = []
+
+        artifact = await capture_massive_live(
+            "QQQ",
+            1,
+            streamer=streamer,
+            status_callback=observed_statuses.append,
+        )
+
+        self.assertEqual(observed_statuses, [])
+        self.assertEqual(
+            artifact["events"][0]["provider_record"]["i"],
+            "without-status",
+        )
+        self.assertTrue(streamer.cleaned_up)
+
+    async def test_duplicate_observed_statuses_are_reported_once(self) -> None:
+        connected = {
+            "ev": "status",
+            "status": "connected",
+            "message": "Connected Successfully",
+        }
+        streamer = _FakeMassiveStreamer(
+            [[connected], [connected, _live_record()]]
+        )
+        observed_statuses: list[str] = []
+
+        await capture_massive_live(
+            "QQQ",
+            1,
+            streamer=streamer,
+            status_callback=observed_statuses.append,
+        )
+
+        self.assertEqual(observed_statuses, ["Connected."])
+
+    async def test_subscription_success_requires_exact_positive_status_evidence(
+        self,
+    ) -> None:
+        streamer = _FakeMassiveStreamer(
+            [
+                [
+                    {
+                        "ev": "status",
+                        "status": "success",
+                        "message": "unsubscribed to: T.QQQ",
+                    },
+                    {
+                        "ev": "status",
+                        "status": "success",
+                        "message": "subscribed to: T.QQQX",
+                    },
+                    _live_record(trade_id="after-nonmatching-statuses"),
+                ]
+            ]
+        )
+        observed_statuses: list[str] = []
+
+        artifact = await capture_massive_live(
+            "QQQ",
+            1,
+            streamer=streamer,
+            status_callback=observed_statuses.append,
+        )
+
+        self.assertEqual(observed_statuses, [])
+        self.assertEqual(
+            artifact["events"][0]["provider_record"]["i"],
+            "after-nonmatching-statuses",
+        )
+
+    async def test_authentication_failure_is_canonical_redacted_and_unpromoted(
+        self,
+    ) -> None:
+        secret = "fake-api-key-that-must-not-appear"
+        streamer = _FakeMassiveStreamer(
+            [
+                [
+                    {
+                        "ev": "status",
+                        "status": "auth_failed",
+                        "message": f"authentication failed for {secret}",
+                    }
+                ]
+            ]
+        )
+        output = StringIO()
+
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            artifact_path = Path(temporary_directory) / "capture.json"
+            with self.assertRaisesRegex(
+                SeamProbeError,
+                "Massive authentication or authorization failed",
+            ) as raised:
+                await run_capture_command(
+                    "QQQ",
+                    1,
+                    artifact_path,
+                    streamer=streamer,
+                    output_stream=output,
+                )
+            self.assertFalse(artifact_path.exists())
+
+        self.assertNotIn(secret, str(raised.exception))
+        self.assertNotIn(secret, output.getvalue())
+        self.assertTrue(streamer.cleaned_up)
+
+    async def test_subscription_failure_is_canonical_and_unpromoted(self) -> None:
+        streamer = _FakeMassiveStreamer(
+            [
+                [
+                    {
+                        "ev": "status",
+                        "status": "subscription_failed",
+                        "message": "failed to subscribe to: T.QQQ",
+                    }
+                ]
+            ]
+        )
+
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            artifact_path = Path(temporary_directory) / "capture.json"
+            with self.assertRaisesRegex(
+                SeamProbeError,
+                "Massive subscription failed for T.QQQ",
+            ):
+                await run_capture_command(
+                    "QQQ",
+                    1,
+                    artifact_path,
+                    streamer=streamer,
+                    output_stream=StringIO(),
+                )
+            self.assertFalse(artifact_path.exists())
+
+        self.assertTrue(streamer.cleaned_up)
+
+    async def test_progress_is_single_line_bounded_and_fifo_neutral(self) -> None:
+        target = 500
+        records = [
+            _live_record(trade_id=f"trade-{index:03d}", sequence=index)
+            for index in range(target)
+        ]
+        expected = deepcopy(records)
+        streamer = _FakeMassiveStreamer([records])
+        output = StringIO()
+
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            artifact_path = Path(temporary_directory) / "capture.json"
+            artifact = await run_capture_command(
+                "QQQ",
+                target,
+                artifact_path,
+                streamer=streamer,
+                output_stream=output,
+            )
+
+        rendered = output.getvalue()
+        progress_updates = rendered.count("\rCaptured ")
+        self.assertLessEqual(progress_updates, MAX_CAPTURE_PROGRESS_UPDATES + 1)
+        self.assertIn("\rCaptured 0 trades...", rendered)
+        self.assertIn("\rCaptured 500 trades.\n", rendered)
+        prior_message = "Captured 475 trades..."
+        self.assertIn(
+            "\r" + " " * len(prior_message) + "\rCaptured 500 trades.\n",
+            rendered,
+        )
+        self.assertNotIn("\nCaptured 1 trades", rendered)
+        self.assertEqual(
+            [
+                event["provider_record"]
+                for event in artifact["events"]
+            ],
+            expected,
+        )
+        self.assertEqual(
+            [event["capture_index"] for event in artifact["events"]],
+            list(range(target)),
+        )
+
+    async def test_idle_timeout_before_any_provider_activity_is_distinct(self) -> None:
+        timer = _ControlledIdleTimer()
+        streamer = _HangingMassiveStreamer([])
+
+        timeout = await self._run_until_idle_timeout(
+            streamer,
+            timer,
+            timer_call_number=1,
+            target=1,
+        )
+
+        self.assertEqual(
+            str(timeout),
+            "Timed out waiting for Massive WebSocket activity.",
+        )
+        self.assertEqual(timeout.captured_count, 0)
+        self.assertFalse(timeout.provider_activity_observed)
+
+    async def test_idle_timeout_after_status_activity_without_trade_is_distinct(
+        self,
+    ) -> None:
+        timer = _ControlledIdleTimer()
+        streamer = _HangingMassiveStreamer(
+            [[{"ev": "status", "status": "connected"}]]
+        )
+
+        timeout = await self._run_until_idle_timeout(
+            streamer,
+            timer,
+            timer_call_number=2,
+            target=1,
+        )
+
+        self.assertEqual(
+            str(timeout),
+            "Provider active, but no QQQ trade arrived before the idle timeout.",
+        )
+        self.assertEqual(timeout.captured_count, 0)
+        self.assertTrue(timeout.provider_activity_observed)
+
+    async def test_idle_timeout_after_partial_capture_reports_count_and_no_artifact(
+        self,
+    ) -> None:
+        timer = _ControlledIdleTimer()
+        streamer = _HangingMassiveStreamer(
+            [[_live_record(trade_id="partial")]]
+        )
+
+        timeout = await self._run_until_idle_timeout(
+            streamer,
+            timer,
+            timer_call_number=2,
+            target=2,
+        )
+
+        self.assertEqual(
+            str(timeout),
+            "Capture stalled after 1 trades; no provider activity arrived "
+            "before the idle timeout.",
+        )
+        self.assertEqual(timeout.captured_count, 1)
+        self.assertTrue(timeout.provider_activity_observed)
+
+    async def test_early_stream_termination_cleans_up_and_writes_no_artifact(
+        self,
+    ) -> None:
+        streamer = _FakeMassiveStreamer(
+            [[_live_record(trade_id="only-partial")]]
+        )
+
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            artifact_path = Path(temporary_directory) / "capture.json"
+            with self.assertRaisesRegex(
+                SeamProbeError,
+                "ended after 1 of 2 requested trades",
+            ):
+                await run_capture_command(
+                    "QQQ",
+                    2,
+                    artifact_path,
+                    streamer=streamer,
+                    output_stream=StringIO(),
+                )
+            self.assertFalse(artifact_path.exists())
+
+        self.assertTrue(streamer.cleaned_up)
+
+    async def test_cancellation_cleans_up_without_promoting_partial_evidence(
+        self,
+    ) -> None:
+        timer = _ControlledIdleTimer()
+        partial_count = 237
+        streamer = _HangingMassiveStreamer(
+            [
+                [
+                    _live_record(
+                        trade_id=f"partial-before-cancel-{index}",
+                        sequence=index,
+                    )
+                    for index in range(partial_count)
+                ]
+            ]
+        )
+        output = StringIO()
+        console = CaptureConsole(output, 500)
+
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            artifact_path = Path(temporary_directory) / "capture.json"
+            capture_task = asyncio.create_task(
+                run_capture_command(
+                    "QQQ",
+                    500,
+                    artifact_path,
+                    streamer=streamer,
+                    console=console,
+                    idle_timer_factory=timer,
+                )
+            )
+            await timer.wait_for_call(2)
+            capture_task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await asyncio.wait_for(capture_task, timeout=2.0)
+            self.assertFalse(artifact_path.exists())
+
+        await asyncio.sleep(0)
+        self.assertEqual(console.captured_count, partial_count)
+        self.assertIn("\rCaptured 225 trades...", output.getvalue())
+        self.assertNotIn("\rCaptured 237 trades", output.getvalue())
+        self.assertTrue(streamer.cleaned_up)
+        self.assertTrue(timer.all_started_timers_finished)
+        self._assert_no_live_owned_tasks(timer)
+
+    async def test_existing_output_preflight_does_not_start_stream(self) -> None:
+        streamer = _FakeMassiveStreamer([[_live_record()]])
+
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            artifact_path = Path(temporary_directory) / "capture.json"
+            artifact_path.write_text("existing evidence", encoding="utf-8")
+            with self.assertRaisesRegex(SeamProbeError, "refusing to overwrite"):
+                await run_capture_command(
+                    "QQQ",
+                    1,
+                    artifact_path,
+                    streamer=streamer,
+                    output_stream=StringIO(),
+                )
+            self.assertEqual(
+                artifact_path.read_text(encoding="utf-8"),
+                "existing evidence",
+            )
+
+        self.assertEqual(streamer.commands, [])
+        self.assertFalse(streamer.cleaned_up)
+
+    async def test_startup_feed_redacts_credentials_and_url_parameters(self) -> None:
+        secret = "must-not-be-rendered"
+        streamer = _FakeMassiveStreamer([[_live_record()]])
+        streamer.websocket_url = (
+            f"wss://operator:{secret}@delayed.massive.com/stocks"
+            f"?apiKey={secret}#private"
+        )
+        output = StringIO()
+
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            await run_capture_command(
+                "QQQ",
+                1,
+                Path(temporary_directory) / "capture.json",
+                streamer=streamer,
+                output_stream=output,
+            )
+
+        rendered = output.getvalue()
+        self.assertIn("Feed: wss://delayed.massive.com/stocks\n", rendered)
+        self.assertNotIn(secret, rendered)
+        self.assertNotIn("operator", rendered)
+        self.assertNotIn("apiKey", rendered)
+
+    def test_parser_exposes_conservative_configurable_idle_timeout(self) -> None:
+        parser = build_parser()
+        default_args = parser.parse_args(
+            ["capture", "--output", "capture.json"]
+        )
+        custom_args = parser.parse_args(
+            [
+                "capture",
+                "--output",
+                "capture.json",
+                "--idle-timeout-seconds",
+                "7.5",
+            ]
+        )
+
+        self.assertEqual(
+            default_args.idle_timeout_seconds,
+            DEFAULT_CAPTURE_IDLE_TIMEOUT_SECONDS,
+        )
+        self.assertEqual(DEFAULT_CAPTURE_IDLE_TIMEOUT_SECONDS, 120.0)
+        self.assertEqual(custom_args.idle_timeout_seconds, 7.5)
+
+    async def _run_until_idle_timeout(
+        self,
+        streamer: "_HangingMassiveStreamer",
+        timer: "_ControlledIdleTimer",
+        *,
+        timer_call_number: int,
+        target: int,
+    ) -> CaptureIdleTimeout:
+        baseline_tasks = set(asyncio.all_tasks())
+        output = StringIO()
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            artifact_path = Path(temporary_directory) / "capture.json"
+            capture_task = asyncio.create_task(
+                run_capture_command(
+                    "QQQ",
+                    target,
+                    artifact_path,
+                    streamer=streamer,
+                    output_stream=output,
+                    idle_timer_factory=timer,
+                )
+            )
+            timer_index = await timer.wait_for_call(timer_call_number)
+            timer.fire(timer_index)
+            with self.assertRaises(CaptureIdleTimeout) as raised:
+                await asyncio.wait_for(capture_task, timeout=2.0)
+            self.assertFalse(artifact_path.exists())
+
+        await asyncio.sleep(0)
+        self.assertTrue(streamer.cleaned_up)
+        self.assertTrue(timer.all_started_timers_finished)
+        leaked = [
+            task
+            for task in asyncio.all_tasks()
+            if task not in baseline_tasks and not task.done()
+        ]
+        self.assertEqual(leaked, [])
+        return raised.exception
+
+    def _assert_no_live_owned_tasks(self, timer: "_ControlledIdleTimer") -> None:
+        leaked = [
+            task
+            for task in asyncio.all_tasks()
+            if task in timer.owner_tasks and not task.done()
+        ]
+        self.assertEqual(leaked, [])
+
+
+class M1BCaptureCliTests(unittest.TestCase):
+    def test_main_reports_all_three_idle_states_without_promoting_artifact(
+        self,
+    ) -> None:
+        cases = (
+            (
+                "no-activity",
+                _HangingMassiveStreamer([]),
+                1,
+                1,
+                "Timed out waiting for Massive WebSocket activity.",
+                0,
+            ),
+            (
+                "status-only",
+                _HangingMassiveStreamer(
+                    [[{"ev": "status", "status": "connected"}]]
+                ),
+                1,
+                2,
+                "Provider active, but no QQQ trade arrived before the idle timeout.",
+                0,
+            ),
+            (
+                "partial",
+                _HangingMassiveStreamer(
+                    [[_live_record(trade_id="cli-partial")]]
+                ),
+                2,
+                2,
+                "Capture stalled after 1 trades; no provider activity arrived "
+                "before the idle timeout.",
+                1,
+            ),
+        )
+
+        for (
+            case_name,
+            streamer,
+            target,
+            timer_call,
+            expected_error,
+            expected_count,
+        ) in cases:
+            with self.subTest(case=case_name):
+                stdout = StringIO()
+                stderr = StringIO()
+                timer = _NthCallIdleTimer(timer_call)
+                with tempfile.TemporaryDirectory() as temporary_directory:
+                    artifact_path = Path(temporary_directory) / "capture.json"
+                    with redirect_stdout(stdout), redirect_stderr(stderr):
+                        exit_code = main(
+                            [
+                                "capture",
+                                "--symbol",
+                                "QQQ",
+                                "--event-count",
+                                str(target),
+                                "--idle-timeout-seconds",
+                                "3",
+                                "--output",
+                                str(artifact_path),
+                            ],
+                            capture_streamer=streamer,
+                            idle_timer_factory=timer,
+                            runtime_environment_loader=lambda: None,
+                        )
+                    self.assertFalse(artifact_path.exists())
+
+                self.assertEqual(exit_code, 1)
+                self.assertIn("M1B Massive seam capture\n", stdout.getvalue())
+                self.assertIn("\rCaptured 0 trades...", stdout.getvalue())
+                self.assertIn(
+                    "M1B diagnostic error: " + expected_error,
+                    stderr.getvalue(),
+                )
+                self.assertIn(
+                    f"Captured {expected_count} trades.",
+                    stderr.getvalue(),
+                )
+                self.assertIn(
+                    "No completed capture artifact was written.",
+                    stderr.getvalue(),
+                )
+                self.assertNotIn("Traceback", stdout.getvalue())
+                self.assertNotIn("Traceback", stderr.getvalue())
+                self.assertTrue(streamer.cleaned_up)
+                self.assertTrue(timer.all_started_timers_finished)
+
+    def test_main_auth_failure_redacts_secret_and_writes_no_artifact(self) -> None:
+        secret = "cli-secret-must-never-appear"
+        streamer = _FakeMassiveStreamer(
+            [
+                [
+                    {
+                        "ev": "status",
+                        "status": "auth_failed",
+                        "message": f"authentication failed for {secret}",
+                    }
+                ]
+            ]
+        )
+        streamer.websocket_url = (
+            f"wss://operator:{secret}@delayed.massive.com/stocks"
+            f"?apiKey={secret}"
+        )
+        stdout = StringIO()
+        stderr = StringIO()
+
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            artifact_path = Path(temporary_directory) / "capture.json"
+            with patch.dict(os.environ, {"POLYGON_API_KEY": secret}):
+                with redirect_stdout(stdout), redirect_stderr(stderr):
+                    exit_code = main(
+                        [
+                            "capture",
+                            "--output",
+                            str(artifact_path),
+                        ],
+                        capture_streamer=streamer,
+                        runtime_environment_loader=lambda: None,
+                    )
+            self.assertFalse(artifact_path.exists())
+
+        combined = stdout.getvalue() + stderr.getvalue()
+        self.assertEqual(exit_code, 1)
+        self.assertNotIn(secret, combined)
+        self.assertNotIn("operator", combined)
+        self.assertIn(
+            "M1B diagnostic error: Massive authentication or authorization failed.",
+            stderr.getvalue(),
+        )
+        self.assertNotIn("Traceback", combined)
+        self.assertTrue(streamer.cleaned_up)
+
+    def test_main_invalid_websocket_uri_is_concise_redacted_and_unpromoted(
+        self,
+    ) -> None:
+        secret = "invalid-uri-secret-must-never-appear"
+        streamer = _InvalidURIMassiveStreamer(secret)
+        stdout = StringIO()
+        stderr = StringIO()
+
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            artifact_path = Path(temporary_directory) / "capture.json"
+            with patch.dict(os.environ, {"POLYGON_API_KEY": secret}):
+                with redirect_stdout(stdout), redirect_stderr(stderr):
+                    exit_code = main(
+                        [
+                            "capture",
+                            "--output",
+                            str(artifact_path),
+                        ],
+                        capture_streamer=streamer,
+                        runtime_environment_loader=lambda: None,
+                    )
+            self.assertFalse(artifact_path.exists())
+
+        combined = stdout.getvalue() + stderr.getvalue()
+        self.assertEqual(exit_code, 1)
+        self.assertIn("M1B diagnostic error:", stderr.getvalue())
+        self.assertIn("<redacted>", stderr.getvalue())
+        self.assertIn(
+            "No completed capture artifact was written.",
+            stderr.getvalue(),
+        )
+        self.assertNotIn(secret, combined)
+        self.assertNotIn("Traceback", combined)
+        self.assertTrue(streamer.cleaned_up)
+        self.assertEqual(streamer.commands[-1], "disconnect")
+
+    def test_main_capture_keyboard_interrupt_reports_exact_partial_count(self) -> None:
+        partial_count = 237
+        streamer = _InterruptingMassiveStreamer(
+            [
+                [
+                    _live_record(
+                        trade_id=f"interrupt-{index}",
+                        sequence=index,
+                    )
+                    for index in range(partial_count)
+                ]
+            ]
+        )
+        stdout = StringIO()
+        stderr = StringIO()
+
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            artifact_path = Path(temporary_directory) / "capture.json"
+            with redirect_stdout(stdout), redirect_stderr(stderr):
+                exit_code = main(
+                    [
+                        "capture",
+                        "--symbol",
+                        "QQQ",
+                        "--event-count",
+                        "500",
+                        "--output",
+                        str(artifact_path),
+                    ],
+                    capture_streamer=streamer,
+                    runtime_environment_loader=lambda: None,
+                )
+            self.assertFalse(artifact_path.exists())
+
+        self.assertEqual(exit_code, 130)
+        self.assertIn("M1B capture interrupted by user.", stderr.getvalue())
+        self.assertIn("Captured 237 trades.", stderr.getvalue())
+        self.assertIn(
+            "No completed capture artifact was written.",
+            stderr.getvalue(),
+        )
+        self.assertNotIn("Traceback", stdout.getvalue() + stderr.getvalue())
+        self.assertTrue(streamer.cleaned_up)
+
+    def test_main_compare_keyboard_interrupt_is_clean(self) -> None:
+        stdout = StringIO()
+        stderr = StringIO()
+
+        async def unused_history_fetcher(*args: Any, **kwargs: Any) -> Any:
+            del args, kwargs
+            return None
+
+        def interrupt_runner(awaitable: Any) -> Any:
+            awaitable.close()
+            raise KeyboardInterrupt
+
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            capture_path = Path(temporary_directory) / "capture.json"
+            report_path = Path(temporary_directory) / "report.json"
+            write_capture_artifact(
+                capture_path,
+                _capture([_live_record()]),
+            )
+            with redirect_stdout(stdout), redirect_stderr(stderr):
+                exit_code = main(
+                    [
+                        "compare",
+                        str(capture_path),
+                        "--output",
+                        str(report_path),
+                    ],
+                    runtime_environment_loader=lambda: None,
+                    history_window_fetcher=unused_history_fetcher,
+                    async_runner=interrupt_runner,
+                )
+            self.assertFalse(report_path.exists())
+
+        self.assertEqual(exit_code, 130)
+        self.assertEqual(stdout.getvalue(), "")
+        self.assertIn("M1B compare interrupted by user.", stderr.getvalue())
+        self.assertNotIn("Traceback", stderr.getvalue())
+
+    def test_interrupted_writer_removes_the_path_created_by_that_write(self) -> None:
+        artifact = _capture([_live_record()])
+        real_path_open = Path.open
+
+        def interrupted_open(path: Path, *args: Any, **kwargs: Any) -> Any:
+            real_handle = real_path_open(path, *args, **kwargs)
+            return _InterruptingWriteContext(real_handle)
+
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            artifact_path = Path(temporary_directory) / "capture.json"
+            with patch.object(Path, "open", new=interrupted_open):
+                with self.assertRaises(KeyboardInterrupt):
+                    write_capture_artifact(artifact_path, artifact)
+            self.assertFalse(artifact_path.exists())
+
+
 class M1BProductionBoundaryTests(unittest.IsolatedAsyncioTestCase):
     async def test_diagnostic_does_not_change_current_warm_boot_contract(
         self,
@@ -1599,6 +2372,132 @@ class _FakeMassiveStreamer(BaseTradeStreamer):
 
     def extract_trade_ticks(self, raw_message: Any) -> list[dict[str, Any]]:
         return extract_polygon_trade_ticks(raw_message)
+
+
+class _HangingMassiveStreamer(_FakeMassiveStreamer):
+    """Yield a finite script, then remain idle until cancellation."""
+
+    async def raw_messages(self) -> AsyncIterator[Any]:
+        for payload in self._payloads:
+            yield deepcopy(payload)
+        await asyncio.Future()
+
+
+class _InterruptingMassiveStreamer(_FakeMassiveStreamer):
+    """Raise the same BaseException delivered by an operator Ctrl+C."""
+
+    async def raw_messages(self) -> AsyncIterator[Any]:
+        for payload in self._payloads:
+            yield deepcopy(payload)
+        raise KeyboardInterrupt
+
+
+class _InvalidURIMassiveStreamer(_FakeMassiveStreamer):
+    """Raise the installed WebSocket configuration exception without I/O."""
+
+    def __init__(self, secret: str) -> None:
+        super().__init__([])
+        self._secret = secret
+
+    async def raw_messages(self) -> AsyncIterator[Any]:
+        raise InvalidURI(
+            f"wss://delayed.massive.com/stocks?apiKey={self._secret}",
+            f"invalid test credential {self._secret}",
+        )
+        yield  # pragma: no cover - preserves the async-generator contract.
+
+
+class _ControlledIdleTimer:
+    """Let a test trigger a specific watchdog timer without wall-clock sleeps."""
+
+    def __init__(self) -> None:
+        self._events: list[asyncio.Event] = []
+        self._started: asyncio.Queue[int] = asyncio.Queue()
+        self._finished: set[int] = set()
+        self.owner_tasks: set[asyncio.Task[Any]] = set()
+        self.requested_seconds: list[float] = []
+
+    def __call__(self, seconds: float) -> Any:
+        timer_index = len(self._events)
+        timer_event = asyncio.Event()
+        self._events.append(timer_event)
+        self.requested_seconds.append(seconds)
+
+        async def wait_for_release() -> None:
+            current_task = asyncio.current_task()
+            if current_task is not None:
+                self.owner_tasks.add(current_task)
+            self._started.put_nowait(timer_index)
+            try:
+                await timer_event.wait()
+            finally:
+                self._finished.add(timer_index)
+
+        return wait_for_release()
+
+    async def wait_for_call(self, call_number: int) -> int:
+        observed_index = -1
+        while observed_index + 1 < call_number:
+            observed_index = await asyncio.wait_for(
+                self._started.get(),
+                timeout=2.0,
+            )
+        return observed_index
+
+    def fire(self, timer_index: int) -> None:
+        self._events[timer_index].set()
+
+    @property
+    def all_started_timers_finished(self) -> bool:
+        return set(range(len(self._events))).issubset(self._finished)
+
+
+class _NthCallIdleTimer:
+    """Complete exactly one selected watchdog call without using a clock."""
+
+    def __init__(self, completing_call: int) -> None:
+        self._completing_call = completing_call
+        self._call_count = 0
+        self._finished: set[int] = set()
+
+    def __call__(self, seconds: float) -> Any:
+        del seconds
+        self._call_count += 1
+        call_number = self._call_count
+
+        async def wait_or_complete() -> None:
+            try:
+                if call_number == self._completing_call:
+                    return
+                await asyncio.Future()
+            finally:
+                self._finished.add(call_number)
+
+        return wait_or_complete()
+
+    @property
+    def all_started_timers_finished(self) -> bool:
+        return set(range(1, self._call_count + 1)).issubset(self._finished)
+
+
+class _InterruptingWriteContext:
+    """Write a prefix, then model Ctrl+C inside the filesystem write."""
+
+    def __init__(self, handle: Any) -> None:
+        self._handle = handle
+
+    def __enter__(self) -> "_InterruptingWriteContext":
+        self._handle.__enter__()
+        return self
+
+    def __exit__(self, *args: Any) -> Any:
+        return self._handle.__exit__(*args)
+
+    def write(self, value: str) -> int:
+        prefix = value[: max(1, len(value) // 2)]
+        self._handle.write(prefix)
+        self._handle.flush()
+        raise KeyboardInterrupt
 
 
 class _ProbeResponse:

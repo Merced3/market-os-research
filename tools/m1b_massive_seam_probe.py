@@ -19,11 +19,23 @@ from collections import Counter, defaultdict
 from copy import deepcopy
 from datetime import datetime, timezone
 import json
+import math
 import os
 from pathlib import Path
 import sys
-from typing import Any, Iterable, Mapping, Optional, Sequence
-from urllib.parse import parse_qs, quote, urlsplit
+from typing import (
+    Any,
+    Awaitable,
+    Callable,
+    Iterable,
+    Mapping,
+    Optional,
+    Sequence,
+    TextIO,
+)
+from urllib.parse import parse_qs, quote, urlsplit, urlunsplit
+
+from websockets.exceptions import WebSocketException
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -51,6 +63,9 @@ CAPTURE_SCHEMA = "market_os.m1b.massive_live_capture"
 CAPTURE_SCHEMA_VERSION = 1
 REPORT_SCHEMA = "market_os.m1b.massive_seam_comparison"
 REPORT_SCHEMA_VERSION = 1
+
+DEFAULT_CAPTURE_IDLE_TIMEOUT_SECONDS = 120.0
+MAX_CAPTURE_PROGRESS_UPDATES = 20
 
 PARITY_ANALYSIS_COMPLETE = "PARITY ANALYSIS COMPLETE"
 HISTORICAL_OVERLAP_NOT_YET_AVAILABLE = (
@@ -108,6 +123,117 @@ _REQUIRED_STATE_PARITY_FIELDS = {
 
 class SeamProbeError(RuntimeError):
     """Raised when a diagnostic artifact or operation is invalid."""
+
+
+class CaptureIdleTimeout(SeamProbeError):
+    """Raised when the Massive stream yields no activity before the bound."""
+
+    def __init__(
+        self,
+        *,
+        symbol: str,
+        captured_count: int,
+        provider_activity_observed: bool,
+    ) -> None:
+        self.symbol = symbol
+        self.captured_count = captured_count
+        self.provider_activity_observed = provider_activity_observed
+        if captured_count:
+            message = (
+                f"Capture stalled after {captured_count} trades; no provider "
+                "activity arrived before the idle timeout."
+            )
+        elif provider_activity_observed:
+            message = (
+                f"Provider active, but no {symbol} trade arrived before the "
+                "idle timeout."
+            )
+        else:
+            message = "Timed out waiting for Massive WebSocket activity."
+        super().__init__(message)
+
+
+class CaptureConsole:
+    """Render bounded capture telemetry without exposing provider payloads."""
+
+    def __init__(self, stream: TextIO, target_count: int) -> None:
+        self._stream = stream
+        self._target_count = target_count
+        self._progress_step = max(
+            1,
+            math.ceil(target_count / MAX_CAPTURE_PROGRESS_UPDATES),
+        )
+        self._progress_active = False
+        self._completed = False
+        self._rendered_width = 0
+        self.captured_count = 0
+        self.capture_started = False
+        self.artifact_written = False
+
+    def show_startup(
+        self,
+        *,
+        symbol: str,
+        feed: str,
+        output_path: Path,
+    ) -> None:
+        self.capture_started = True
+        self._stream.write(
+            "M1B Massive seam capture\n"
+            f"Symbol: {symbol}\n"
+            f"Target: {self._target_count} trades\n"
+            f"Feed: {feed}\n"
+            f"Output: {output_path}\n"
+            "Artifact is written only after a complete capture.\n"
+        )
+        self._stream.flush()
+
+    def show_status(self, message: str) -> None:
+        self._begin_clean_line()
+        self._stream.write(message + "\n")
+        self._stream.flush()
+        if not self._completed:
+            self._render_progress(self.captured_count, completed=False)
+
+    def show_progress(self, captured_count: int) -> None:
+        self.captured_count = captured_count
+        completed = captured_count == self._target_count
+        if (
+            captured_count != 0
+            and not completed
+            and captured_count % self._progress_step != 0
+        ):
+            return
+        self._render_progress(captured_count, completed=completed)
+        self._completed = completed
+
+    def ensure_clean_line(self) -> None:
+        self._begin_clean_line()
+
+    def mark_artifact_written(self) -> None:
+        self.artifact_written = True
+
+    def _begin_clean_line(self) -> None:
+        if self._progress_active:
+            self._stream.write("\n")
+            self._stream.flush()
+            self._progress_active = False
+            self._rendered_width = 0
+
+    def _render_progress(self, captured_count: int, *, completed: bool) -> None:
+        ending = "." if completed else "..."
+        message = f"Captured {captured_count} trades{ending}"
+        if self._rendered_width > len(message):
+            self._stream.write("\r" + " " * self._rendered_width)
+        self._stream.write("\r" + message)
+        self._rendered_width = len(message)
+        if completed:
+            self._stream.write("\n")
+            self._progress_active = False
+            self._rendered_width = 0
+        else:
+            self._progress_active = True
+        self._stream.flush()
 
 
 def make_capture_artifact(
@@ -369,11 +495,19 @@ async def capture_massive_live(
     event_count: int,
     *,
     streamer: Optional[BaseTradeStreamer] = None,
+    idle_timeout_seconds: float = DEFAULT_CAPTURE_IDLE_TIMEOUT_SECONDS,
+    status_callback: Optional[Callable[[str], None]] = None,
+    progress_callback: Optional[Callable[[int], None]] = None,
+    idle_timer_factory: Callable[[float], Awaitable[Any]] = asyncio.sleep,
 ) -> dict[str, Any]:
     """Capture a bounded sample from the existing Massive live adapter."""
 
     if not _is_positive_integer(event_count):
         raise SeamProbeError("event_count must be a positive integer")
+    if not _is_positive_finite_number(idle_timeout_seconds):
+        raise SeamProbeError(
+            "idle_timeout_seconds must be a positive finite number"
+        )
     normalized_symbol = normalize_symbol(symbol)
     active_streamer = streamer or create_trade_streamer_from_env(
         provider_name="polygon", symbol=normalized_symbol
@@ -383,8 +517,38 @@ async def capture_massive_live(
     records: list[dict[str, Any]] = []
     started_at = _utc_now_text()
     payloads = active_streamer.stream_raw_payloads()
+    provider_activity_observed = False
+    observed_status_notifications: set[str] = set()
+    if progress_callback is not None:
+        progress_callback(0)
     try:
-        async for raw_payload in payloads:
+        while True:
+            try:
+                raw_payload = await _next_payload_before_idle(
+                    payloads,
+                    float(idle_timeout_seconds),
+                    idle_timer_factory,
+                )
+            except asyncio.TimeoutError as exc:
+                raise CaptureIdleTimeout(
+                    symbol=normalized_symbol,
+                    captured_count=len(records),
+                    provider_activity_observed=provider_activity_observed,
+                ) from exc
+            except StopAsyncIteration:
+                break
+
+            provider_activity_observed = True
+            for notification in _massive_status_notifications(
+                raw_payload,
+                normalized_symbol,
+            ):
+                if notification in observed_status_notifications:
+                    continue
+                observed_status_notifications.add(notification)
+                if status_callback is not None:
+                    status_callback(notification)
+
             # The adapter, not this tool, selects individual trade events.
             # Auth, status, and unrelated messages therefore never enter the
             # artifact.
@@ -400,8 +564,13 @@ async def capture_massive_live(
                 if not isinstance(provider_record, Mapping):
                     continue
                 records.append(deepcopy(dict(provider_record)))
-                if len(records) >= event_count:
-                    ended_at = _utc_now_text()
+                captured_count = len(records)
+                completed = captured_count >= event_count
+                ended_at = _utc_now_text() if completed else None
+                if progress_callback is not None:
+                    progress_callback(captured_count)
+                if completed:
+                    assert ended_at is not None
                     return make_capture_artifact(
                         normalized_symbol,
                         records,
@@ -414,8 +583,210 @@ async def capture_massive_live(
             await close_payloads()
 
     raise SeamProbeError(
-        "the Massive live stream ended before the requested trade count was captured"
+        "the Massive live stream ended after "
+        f"{len(records)} of {event_count} requested trades; "
+        "no completed capture artifact was written"
     )
+
+
+async def run_capture_command(
+    symbol: str,
+    event_count: int,
+    output_path: str | Path,
+    *,
+    idle_timeout_seconds: float = DEFAULT_CAPTURE_IDLE_TIMEOUT_SECONDS,
+    streamer: Optional[BaseTradeStreamer] = None,
+    console: Optional[CaptureConsole] = None,
+    output_stream: Optional[TextIO] = None,
+    idle_timer_factory: Callable[[float], Awaitable[Any]] = asyncio.sleep,
+) -> dict[str, Any]:
+    """Run capture startup, telemetry, and all-or-nothing artifact promotion."""
+
+    if not _is_positive_integer(event_count):
+        raise SeamProbeError("event_count must be a positive integer")
+    if not _is_positive_finite_number(idle_timeout_seconds):
+        raise SeamProbeError(
+            "idle_timeout_seconds must be a positive finite number"
+        )
+    normalized_symbol = normalize_symbol(symbol)
+    destination = Path(output_path)
+    _require_output_path_available(destination, "capture artifact")
+
+    active_streamer = streamer or create_trade_streamer_from_env(
+        provider_name="polygon",
+        symbol=normalized_symbol,
+    )
+    if not isinstance(active_streamer, BaseTradeStreamer):
+        raise SeamProbeError("streamer must implement BaseTradeStreamer")
+
+    active_console = console or CaptureConsole(
+        output_stream if output_stream is not None else sys.stdout,
+        event_count,
+    )
+    active_console.show_startup(
+        symbol=normalized_symbol,
+        feed=_safe_feed_display(
+            getattr(active_streamer, "websocket_url", "Massive WebSocket")
+        ),
+        output_path=destination,
+    )
+    artifact = await capture_massive_live(
+        normalized_symbol,
+        event_count,
+        streamer=active_streamer,
+        idle_timeout_seconds=idle_timeout_seconds,
+        status_callback=active_console.show_status,
+        progress_callback=active_console.show_progress,
+        idle_timer_factory=idle_timer_factory,
+    )
+    write_capture_artifact(destination, artifact)
+    active_console.mark_artifact_written()
+    return artifact
+
+
+async def _next_payload_before_idle(
+    payloads: Any,
+    idle_timeout_seconds: float,
+    idle_timer_factory: Callable[[float], Awaitable[Any]],
+) -> Any:
+    """Return the next raw payload or raise after a fully cleaned idle timer."""
+
+    next_payload = asyncio.ensure_future(payloads.__anext__())
+    try:
+        idle_timer = asyncio.ensure_future(
+            idle_timer_factory(idle_timeout_seconds)
+        )
+    except BaseException:
+        next_payload.cancel()
+        await asyncio.gather(next_payload, return_exceptions=True)
+        raise
+    tasks = (next_payload, idle_timer)
+    try:
+        done, _ = await asyncio.wait(
+            tasks,
+            return_when=asyncio.FIRST_COMPLETED,
+        )
+        # If activity and the timer race, observable provider activity wins.
+        if next_payload in done or next_payload.done():
+            return next_payload.result()
+        raise asyncio.TimeoutError
+    finally:
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+
+def _massive_status_notifications(
+    raw_payload: Any,
+    symbol: str,
+) -> list[str]:
+    """Return only fixed messages justified by observed Massive statuses."""
+
+    notifications: list[str] = []
+    expected_channel = f"T.{symbol}"
+    for record in _massive_status_records(raw_payload):
+        status_value = record.get("status")
+        message_value = record.get("message")
+        status = (
+            status_value.strip().lower()
+            if isinstance(status_value, str)
+            else ""
+        )
+        message = (
+            message_value.strip().lower()
+            if isinstance(message_value, str)
+            else ""
+        )
+
+        if status in {"subscription_failed", "subscribe_failed"} or (
+            status in {"error", "failed"} and "subscri" in message
+        ):
+            raise SeamProbeError(
+                f"Massive subscription failed for {expected_channel}."
+            )
+
+        if status in {
+            "auth_failed",
+            "authentication_failed",
+            "unauthorized",
+            "not_authorized",
+        } or (
+            status in {"error", "failed"}
+            and any(
+                marker in message
+                for marker in (
+                    "auth",
+                    "api key",
+                    "unauthor",
+                    "not authorized",
+                    "permission",
+                )
+            )
+        ):
+            raise SeamProbeError(
+                "Massive authentication or authorization failed."
+            )
+
+        if status in {"error", "failed"}:
+            raise SeamProbeError(
+                "Massive provider reported an explicit failure status."
+            )
+
+        if status == "connected":
+            notifications.append("Connected.")
+        elif status == "auth_success":
+            notifications.append("Authentication successful.")
+        elif (
+            status == "success"
+            and expected_channel.lower()
+            in _massive_subscribed_channels(message)
+        ):
+            notifications.extend(
+                (
+                    f"Subscribed to {expected_channel}.",
+                    "Waiting for trades...",
+                )
+            )
+    return notifications
+
+
+def _massive_subscribed_channels(message: str) -> set[str]:
+    prefix = "subscribed to:"
+    if not message.startswith(prefix):
+        return set()
+    return {
+        channel.strip()
+        for channel in message[len(prefix) :].split(",")
+        if channel.strip()
+    }
+
+
+def _massive_status_records(raw_payload: Any) -> list[Mapping[str, Any]]:
+    try:
+        decoded = raw_payload
+        if isinstance(decoded, bytes):
+            decoded = decoded.decode("utf-8")
+        if isinstance(decoded, str):
+            decoded = json.loads(decoded)
+    except (json.JSONDecodeError, UnicodeDecodeError, TypeError):
+        return []
+
+    if isinstance(decoded, Mapping):
+        candidates: Sequence[Any] = (decoded,)
+    elif isinstance(decoded, Sequence) and not isinstance(
+        decoded,
+        (str, bytes),
+    ):
+        candidates = decoded
+    else:
+        return []
+    return [
+        candidate
+        for candidate in candidates
+        if isinstance(candidate, Mapping)
+        and candidate.get("ev") == "status"
+    ]
 
 
 async def fetch_massive_history_window(
@@ -531,6 +902,15 @@ def build_parser() -> argparse.ArgumentParser:
     )
     capture_parser.add_argument("--symbol", default=DEFAULT_TARGET_SYMBOL)
     capture_parser.add_argument("--event-count", type=int, default=500)
+    capture_parser.add_argument(
+        "--idle-timeout-seconds",
+        type=float,
+        default=DEFAULT_CAPTURE_IDLE_TIMEOUT_SECONDS,
+        help=(
+            "abort an incomplete capture after this many seconds without a "
+            "provider payload (default: 120)"
+        ),
+    )
     capture_parser.add_argument("--output", required=True, type=Path)
 
     compare_parser = subparsers.add_parser(
@@ -542,28 +922,57 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def main(argv: Optional[Sequence[str]] = None) -> int:
+def main(
+    argv: Optional[Sequence[str]] = None,
+    *,
+    capture_streamer: Optional[BaseTradeStreamer] = None,
+    idle_timer_factory: Callable[[float], Awaitable[Any]] = asyncio.sleep,
+    runtime_environment_loader: Optional[Callable[[], None]] = None,
+    async_runner: Optional[Callable[[Awaitable[Any]], Any]] = None,
+    history_window_fetcher: Optional[Callable[..., Awaitable[Any]]] = None,
+) -> int:
     """Run the narrow two-mode command-line diagnostic."""
 
     parser = build_parser()
     args = parser.parse_args(argv)
+    capture_console: Optional[CaptureConsole] = None
     try:
-        _load_existing_runtime_environment()
+        run_async = async_runner if async_runner is not None else asyncio.run
+        environment_loader = (
+            runtime_environment_loader
+            if runtime_environment_loader is not None
+            else _load_existing_runtime_environment
+        )
+        environment_loader()
         if args.mode == "capture":
-            artifact = asyncio.run(
-                capture_massive_live(args.symbol, args.event_count)
+            capture_console = CaptureConsole(sys.stdout, args.event_count)
+            artifact = run_async(
+                run_capture_command(
+                    args.symbol,
+                    args.event_count,
+                    args.output,
+                    idle_timeout_seconds=args.idle_timeout_seconds,
+                    streamer=capture_streamer,
+                    console=capture_console,
+                    idle_timer_factory=idle_timer_factory,
+                )
             )
-            write_capture_artifact(args.output, artifact)
             print(
                 f"Captured {artifact['event_count']} {artifact['symbol']} "
                 f"trades to {args.output}"
             )
             return 0
 
+        _require_output_path_available(args.output, "comparison report")
         capture = load_capture_artifact(args.capture_artifact)
         window = capture["market_time_window"]
-        fetch = asyncio.run(
-            fetch_massive_history_window(
+        fetch_history = (
+            history_window_fetcher
+            if history_window_fetcher is not None
+            else fetch_massive_history_window
+        )
+        fetch = run_async(
+            fetch_history(
                 capture["symbol"],
                 window["sip_start_ms"],
                 window["sip_end_ms"],
@@ -579,12 +988,93 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         write_comparison_report(args.output, report)
         print(f"{report['status']}: {args.output}")
         return 0 if report["analysis_performed"] else 2
-    except (DataStreamError, SeamProbeError, OSError) as exc:
+    except KeyboardInterrupt:
+        if args.mode == "capture":
+            if capture_console is not None:
+                capture_console.ensure_clean_line()
+            captured_count = (
+                capture_console.captured_count
+                if capture_console is not None
+                else 0
+            )
+            print("M1B capture interrupted by user.", file=sys.stderr)
+            print(
+                f"Captured {captured_count} trades.",
+                file=sys.stderr,
+            )
+            capture_artifact_written = _completed_capture_was_written(
+                capture_console,
+                args.output,
+                args.symbol,
+                args.event_count,
+            )
+            if capture_artifact_written:
+                print(
+                    f"Completed capture artifact was written to {args.output}.",
+                    file=sys.stderr,
+                )
+            else:
+                print(
+                    "No completed capture artifact was written.",
+                    file=sys.stderr,
+                )
+        else:
+            print("M1B compare interrupted by user.", file=sys.stderr)
+        return 130
+    except (
+        DataStreamError,
+        SeamProbeError,
+        OSError,
+        WebSocketException,
+    ) as exc:
+        if capture_console is not None:
+            capture_console.ensure_clean_line()
         print(
             "M1B diagnostic error: " + _redact_runtime_secret(str(exc)),
             file=sys.stderr,
         )
+        if capture_console is not None:
+            print(
+                f"Captured {capture_console.captured_count} trades.",
+                file=sys.stderr,
+            )
+            capture_artifact_written = _completed_capture_was_written(
+                capture_console,
+                args.output,
+                args.symbol,
+                args.event_count,
+            )
+            if capture_artifact_written:
+                print(
+                    f"Completed capture artifact was written to {args.output}.",
+                    file=sys.stderr,
+                )
+            else:
+                print(
+                    "No completed capture artifact was written.",
+                    file=sys.stderr,
+                )
         return 1
+
+
+def _completed_capture_was_written(
+    console: Optional[CaptureConsole],
+    output_path: Path,
+    symbol: str,
+    event_count: int,
+) -> bool:
+    if console is None or not console.capture_started:
+        return False
+    if console.artifact_written:
+        return True
+    try:
+        artifact = load_capture_artifact(output_path)
+        return (
+            artifact["symbol"] == normalize_symbol(symbol)
+            and artifact["event_count"] == event_count
+        )
+    except (DataStreamError, SeamProbeError, OSError):
+        return False
 
 
 def _validated_capture(artifact: Mapping[str, Any]) -> dict[str, Any]:
@@ -2263,6 +2753,38 @@ def _historical_next_cursor(payload: Mapping[str, Any]) -> Optional[str]:
     return values[0].strip()
 
 
+def _require_output_path_available(path: Path, label: str) -> None:
+    if path.exists():
+        raise SeamProbeError(
+            f"refusing to overwrite existing {label}: {path}"
+        )
+
+
+def _safe_feed_display(value: Any) -> str:
+    """Display a configured endpoint without credentials or URL parameters."""
+
+    if not isinstance(value, str) or not value.strip():
+        return "Massive WebSocket"
+    try:
+        parsed = urlsplit(value.strip())
+        if not parsed.scheme or parsed.hostname is None:
+            return "Massive WebSocket"
+        hostname = parsed.hostname
+        if ":" in hostname and not hostname.startswith("["):
+            hostname = f"[{hostname}]"
+        try:
+            port = parsed.port
+        except ValueError:
+            return "Massive WebSocket"
+        netloc = hostname if port is None else f"{hostname}:{port}"
+        sanitized = urlunsplit(
+            (parsed.scheme, netloc, parsed.path, "", "")
+        )
+        return _redact_runtime_secret(sanitized)
+    except (TypeError, ValueError):
+        return "Massive WebSocket"
+
+
 def _write_json_exclusive(
     path: str | Path,
     value: Mapping[str, Any],
@@ -2271,14 +2793,26 @@ def _write_json_exclusive(
     output_path = Path(path)
     serialized = _json_text(value, label)
     output_path.parent.mkdir(parents=True, exist_ok=True)
+    created_by_this_call = False
     try:
         with output_path.open("x", encoding="utf-8", newline="\n") as handle:
+            created_by_this_call = True
             handle.write(serialized)
             handle.write("\n")
     except FileExistsError as exc:
         raise SeamProbeError(
             f"refusing to overwrite existing {label}: {output_path}"
         ) from exc
+    except BaseException:
+        if created_by_this_call:
+            try:
+                output_path.unlink()
+            except OSError as cleanup_error:
+                raise SeamProbeError(
+                    f"{label} write did not complete and the incomplete "
+                    f"file could not be removed: {output_path}"
+                ) from cleanup_error
+        raise
 
 
 def _json_text(value: Mapping[str, Any], label: str) -> str:
@@ -2417,6 +2951,15 @@ def _is_integer(value: Any) -> bool:
 
 def _is_positive_integer(value: Any) -> bool:
     return _is_integer(value) and value > 0
+
+
+def _is_positive_finite_number(value: Any) -> bool:
+    return (
+        isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and math.isfinite(float(value))
+        and float(value) > 0.0
+    )
 
 
 def _proportion(numerator: int, denominator: int) -> Optional[float]:
