@@ -248,6 +248,38 @@ A checked box, `CLOSED` phase, or completed milestone records engineering/histor
         - [x] Keep `HISTORICAL OVERLAP NOT YET AVAILABLE` distinct from a completed parity analysis so the same capture can be compared again after historical coverage becomes available.
         - [x] Add deterministic offline fixtures for capture order, time/sequence disagreement, scoped identity, native value/type parity, corrections, availability, deterministic reruns, and unchanged production Warm Boot behavior.
       - **Boundary:** This is a provider-specific evidence diagnostic, not real QQQ market evidence, a provider-universal contract, a research trial, the future general provider-evidence archive, or a repaired seam. It does not choose the canonical clock, production order, tie-break, sequence semantics, deduplication identity, condition policy, or correction policy; production Warm Boot sorting and timestamp-only overlap filtering remain unchanged.
+    - [x] **Empirical Seam-Evidence Checkpoint — 2026-08-17 / 2026-08-18 — EVIDENCE CROSS-CHECKED**
+      - **Purpose:** Challenge whether later Massive historical REST evidence can reproduce the identity and ordering evidence actually observed through the live Massive interface before installing any production Warm Boot ordering or deduplication rule. This checkpoint tests the provider seam; it is engineering/research-method characterization, not a registered alpha-research trial.
+      - **Evidence Collected:**
+        - 2026-08-17: 500 captured QQQ live trades covering approximately 15:48:05.150–15:48:32.950 ET market time, with a later historical REST comparison over the same captured SIP-millisecond window.
+        - 2026-08-18: 500 captured QQQ live trades covering approximately 10:48:19.846–10:48:33.563 ET market time, providing a deliberately different regular-session replication.
+        - Both primary comparison reports were subsequently checked by the independent read-only `tools/m1b_verify_report.py` verifier.
+        - The independent verifier has deterministic hand-checkable fixtures for perfect correspondence, sequence contradiction, same-millisecond ordering contradiction, boundary-only historical extras, strict-interior extras, native conditions-array ordering differences, missing evidence, identity cardinalities, and deliberately corrupted report counters.
+      - **Frozen Evidence Artifacts:**
+        - `artifacts/qqq-m1b-capture-2026-08-17.json`
+          - SHA-256: `a7f860d4eb6e1e821b37ab49194459fffe4b39ab8ce8cf8d72f68d737120d978`
+        - `artifacts/qqq-m1b-report-2026-08-17-01.json`
+          - SHA-256: `7793328d73794b395f7185a9554a9dc3c8a836ee4e54b1b19d88f5ee2225102e`
+        - `artifacts/qqq-m1b-capture-2026-08-18-midmorning.json`
+          - SHA-256: `a96f3c761f3c81c2acd298204eb24071532131cd36583c7a411f2acff0fa7ac7`
+        - `artifacts/qqq-m1b-report-2026-08-18-midmorning-01.json`
+          - SHA-256: `48f75b1bf995861d3dc67ac881c1af32524568a612e8b1590950a3d6f368e902`
+        - These JSON artifacts remain local/generated evidence rather than Git-tracked source. The hashes bind this development record to the exact evidence files used for the conclusions below.
+      - **Verified Findings:**
+        - Across both captures, 1,000 / 1,000 captured live trades formed unambiguous one-to-one candidate identity matches with historical evidence.
+        - Across those matches, 1,000 / 1,000 live `q` values equaled historical REST `sequence_number`; no sequence contradiction or missing sequence evidence was observed.
+        - 1,000 / 1,000 matched live SIP-millisecond values equaled historical `sip_timestamp // 1_000_000`; no SIP-time contradiction was observed.
+        - The 2026-08-17 sample contained 66 complete live same-millisecond collision buckets; historical SIP-nanosecond order and historical sequence order reproduced observed live FIFO in all 66.
+        - The 2026-08-18 sample contained 97 live collision buckets. Ninety-six complete buckets reproduced live FIFO with zero ordering contradictions. One final-millisecond bucket was boundary-clipped/incomplete because the fixed 500-event capture ended inside that timestamp bucket.
+        - The 2026-08-18 REST comparison contained three historical events not present in the 500-event live capture. All three were confined to the final captured SIP millisecond; zero unmatched historical records occurred strictly inside the captured interval.
+        - Each 500-trade sample contained exactly two native record-field mismatches. All four mismatches across both samples were the same conditions-array ordering difference: live `[10, 2, 41]` versus historical `[2, 10, 41]`. No policy decision is inferred from this difference.
+        - No correction-bearing historical records were observed in either sample, so correction behavior remains empirically unresolved.
+        - The independent verifier reproduced the persisted factual report calculations for both evidence pairs and returned `REPORT CONSISTENCY: VERIFIED`. Its scope is arithmetic over persisted evidence; it does not independently authenticate provider REST retrieval completeness or decide whether M1B passes.
+      - **Interpretation:** These two materially different regular-session samples provide strong bounded empirical support that Massive historical evidence can reproduce the observed identity and ordering of captured live QQQ trades in the cases exercised. They do not prove universal provider behavior.
+      - **Sufficiency Decision:** Untargeted additional 500-trade replication stops here. More ordinary captures are not justified merely to increase sample count. Additional empirical probing should occur only if a specific unresolved production failure mode requires it.
+      - **Warm Boot Contract Note:** A seam window cannot assume that the first or last timestamp bucket is complete merely because its timestamp lies inside the requested interval. Capture or query boundaries can clip a timestamp bucket, so boundary-only count differences must remain distinguishable from strict-interior missing, duplicate, or unmatched evidence.
+      - **Still Unresolved:** Production handling of corrections, reconnects, sequence reset/decrease/duplicate or missing-sequence cases, final overlap identity semantics, condition semantics, and conservative behavior when required evidence is incomplete remain to be frozen and tested.
+      - **Decision Consequence:** M1B now moves from empirical characterization to an explicit production seam decision contract. Production Warm Boot behavior remains unchanged until that contract is reviewed, frozen, implemented, and deterministically tested.
     - **Tasks:**
       - [ ] Freeze the canonical observation/replay clock and its resolution without inventing precision the provider did not supply.
       - [ ] Decide and test ordering and tie-break behavior, including sequence reset, gap, duplicate, decrease, and reconnect semantics.
